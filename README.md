@@ -74,7 +74,8 @@ lines, left the swap files at 0 bytes, and hung with no OOM kill.
 
 ### Swap Files (Overflow)
 
-In `zram+swapfile` mode, swap files provide emergency overflow:
+In `zram+swapfile` mode, swap files provide emergency overflow (when zram
+cannot start, they run behind zswap instead, as in `zswap+swapfile`):
 
 - **Size**: 512MB each, created on demand; a headroom file on btrfs is sized
   to bring total free swap back to twice the trigger level

@@ -68,8 +68,9 @@ apply_autoconfig (auto mode only) ──► configure_mglru()  // lru_gen/min_tt
    │
    ▼
 effective_mode dispatcher:
-   ┌─ ZramSwapfc ─► disable_zswap_for_zram
-   │                ZramPool::new → start_primary → thread::spawn(run_monitor)
+   ┌─ ZramSwapfc ─► ZramPool::new → start_primary → thread::spawn(run_monitor)
+   │                  └─ no zram: run as ZswapSwapfc below
+   │                disable_zswap_for_zram
    │                SwapFile::new → create_initial_swap → run() (blocking loop)
    ├─ ZswapSwapfc ► SwapFile::new(enable_zswap_mode) → create_initial_swap
    │                zswap::start → save_zswap_backup → start_zswap_monitor (thread)

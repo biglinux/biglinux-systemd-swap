@@ -228,8 +228,8 @@ fn dry_run_plan() -> Result<(), Box<dyn std::error::Error>> {
 
     match effective_mode {
         SwapMode::ZramSwapfc => {
-            println!("[dry-run] would: disable zswap (zram+zswap conflict)");
             println!("[dry-run] would: add zram devices via sysfs hot_add");
+            println!("[dry-run] would: disable zswap once zram is up, or use zswap with the swap files if zram cannot start");
             println!(
                 "[dry-run] would: create initial swap file under {}",
                 config
@@ -342,10 +342,15 @@ fn run_zram_swapfc(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
     // Desktop-optimized mode: zram pool for speed + swapfc for overflow
     // zram is faster than zswap because it's a dedicated block device
 
+    let Some(zram) = spawn_zram_pool(config) else {
+        // The swap files alone would hold pages uncompressed; zswap in front of
+        // them gives the compression zram would have.
+        warn!("zram unavailable, using zswap in front of the swap files instead");
+        return run_zswap_swapfc(config);
+    };
+
     // Disable zswap when using zram (per kernel documentation)
     disable_zswap_for_zram();
-
-    let zram = spawn_zram_pool(config);
 
     // Create swapfc for overflow (lower priority) - non-critical
     info!("Setting up swapfc as secondary swap for overflow...");
@@ -364,17 +369,12 @@ fn run_zram_swapfc(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Err(e) => {
-            if zram.is_some() {
-                warn!("Swapfile setup failed, continuing with zram only: {}", e);
-                notify_ready();
-                idle_until_shutdown();
-            } else {
-                error!("Both zram and swapfile failed");
-                return Err(e.into());
-            }
+            warn!("Swapfile setup failed, continuing with zram only: {}", e);
+            notify_ready();
+            idle_until_shutdown();
         }
     }
-    join_zram_monitor(zram);
+    join_zram_monitor(Some(zram));
     Ok(())
 }
 

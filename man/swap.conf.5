@@ -41,7 +41,9 @@ file takes precedence.
 or xfs with at least as much free space as RAM, and zram alone otherwise
 (live systems included).
 .B zram+swapfile
-uses a zram pool as primary swap and swap files for overflow.
+uses a zram pool as primary swap and swap files for overflow; when zram cannot
+start, the swap files run behind zswap as in
+.BR zswap+swapfile .
 .B zswap+swapfile
 uses zswap in front of swap files.
 .B zram

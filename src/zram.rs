@@ -242,6 +242,8 @@ pub enum ZramError {
     ZramctlFailed(String),
     #[error("Pool max devices reached")]
     PoolMaxDevices,
+    #[error("calculated zram disksize is 0")]
+    ZeroDisksize,
 }
 
 pub type Result<T> = std::result::Result<T, ZramError>;
@@ -545,8 +547,7 @@ impl ZramPool {
 
         let total_disksize = self.initial_disksize();
         if total_disksize == 0 {
-            warn!("ZramPool: calculated disksize is 0, skipping");
-            return Ok(());
+            return Err(ZramError::ZeroDisksize);
         }
 
         // Try to adopt existing active zram swap devices first
