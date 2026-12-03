@@ -108,11 +108,27 @@ pub fn activate_swap(
         argv.push("--discard");
     }
     argv.push(what);
-    if let Err(e) = run_cmd_output(&argv) {
-        warn!("swapon {} failed ({}); leaving it to systemd", what, e);
+    let swapped_on = match run_cmd_output(&argv) {
+        Ok(_) => true,
+        Err(e) => {
+            warn!("swapon {} failed ({}); leaving it to systemd", what, e);
+            false
+        }
+    };
+    let handed_over = systemctl(SystemctlAction::DaemonReload, "")
+        .and_then(|()| systemctl(SystemctlAction::Start, unit_name));
+    match handed_over {
+        // The swap is in use either way; an error here would make the caller
+        // drop a device or file the kernel is already writing to.
+        Err(e) if swapped_on => {
+            warn!(
+                "{} is in use, but systemd did not start {}: {}",
+                what, unit_name, e
+            );
+            Ok(())
+        }
+        result => result,
     }
-    systemctl(SystemctlAction::DaemonReload, "")?;
-    systemctl(SystemctlAction::Start, unit_name)
 }
 
 /// Device type for swap unit
