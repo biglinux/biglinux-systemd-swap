@@ -42,6 +42,7 @@ systemd_swap_in_root() {
 }
 
 # Read a key the way the boot helper does, from the files present now.
+# shellcheck disable=SC2154 # swap_mode and swapfcpath are set by read_config
 read_key() {
     read_config
     case $1 in
@@ -101,6 +102,7 @@ teardown() {
 }
 
 @test "read_config: a failing binary is reported, not read as unset" {
+    # shellcheck disable=SC2034 # read by the sourced read_config
     SYSTEMD_SWAP=false
     run read_config
     [ "$status" -ne 0 ]

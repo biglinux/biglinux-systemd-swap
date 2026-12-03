@@ -19,7 +19,8 @@ cargo build && bats tests/*.bats                  # bash helper: fstab idempoten
 ```
 
 CI mirror: `.github/workflows/ci.yml` (jobs: shellcheck, fmt, clippy, test,
-deny, audit, machete, doc, complexity, budgets). Cargo.lock is
+deny, audit, machete, doc, complexity, budgets) and
+`.github/workflows/shell-tests.yml` (bats, after `cargo build`). Cargo.lock is
 committed; gate runs with the locked tree. Binary-size budget 10 MiB.
 Behaviour under memory pressure is checked by hand on a test machine with
 `tests/stress/` (never on a workstation someone is using).
