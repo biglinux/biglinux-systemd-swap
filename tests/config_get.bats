@@ -64,3 +64,10 @@ teardown() {
     [ "$(read_key swapfile_path)" = "/vendor" ]
     [ "$(read_key swap_mode)" = "zram" ]
 }
+
+@test "config_get: a drop-in linked to /dev/null masks the vendor one" {
+    printf '%s\n' 'swapfile_path=/etc-conf' > "$CONFIG_FILE"
+    printf '%s\n' 'swapfile_path=/lib-z' > "${CONFIG_DIRS[0]}/swap.conf.d/z.conf"
+    ln -s /dev/null "${CONFIG_DIRS[2]}/swap.conf.d/z.conf"
+    [ "$(read_key swapfile_path)" = "/etc-conf" ]
+}

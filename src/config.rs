@@ -5,9 +5,10 @@
 //! also evaluated at parse time.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use glob::glob;
 use thiserror::Error;
@@ -72,39 +73,35 @@ impl Config {
             }
         }
 
-        // Load conf.d fragments (etc > run > lib for same basename)
-        let mut config_files: HashMap<String, String> = HashMap::new();
-        for base_path in [VEN_SYSD, RUN_SYSD, ETC_SYSD] {
-            let pattern = format!("{}/swap.conf.d/*.conf", base_path);
-            if let Ok(entries) = glob(&pattern) {
-                for entry in entries.flatten() {
-                    if entry.is_file() {
-                        if let Some(basename) = entry.file_name() {
-                            if let Some(path_str) = entry.to_str() {
-                                debug!("Found {}", path_str);
-                                config_files.insert(
-                                    basename.to_string_lossy().to_string(),
-                                    path_str.to_string(),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Sort by basename and load in order
-        let mut sorted_files: Vec<_> = config_files.into_iter().collect();
-        sorted_files.sort_by(|a, b| a.0.cmp(&b.0));
-
-        for (_, path) in sorted_files {
-            info!("Load: {}", path);
+        for path in Self::fragments(&[VEN_SYSD, RUN_SYSD, ETC_SYSD]) {
+            info!("Load: {}", path.display());
             if let Ok(cfg) = Self::parse_config(&path, &system_vars) {
                 values.extend(cfg);
             }
         }
 
         Ok(Self { values })
+    }
+
+    /// The `swap.conf.d/*.conf` fragments of `dirs`, in load order: sorted by
+    /// name, a fragment in a later directory replacing a same-named one in an
+    /// earlier one. A symlink to /dev/null is kept, so it masks the fragment
+    /// it replaces, as swap.conf(5) says.
+    fn fragments(dirs: &[&str]) -> Vec<PathBuf> {
+        let mut by_name: BTreeMap<OsString, PathBuf> = BTreeMap::new();
+        for dir in dirs {
+            let Ok(entries) = glob(&format!("{}/swap.conf.d/*.conf", dir)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let masked = fs::canonicalize(&entry).is_ok_and(|to| to == Path::new("/dev/null"));
+                if let Some(name) = entry.file_name().filter(|_| entry.is_file() || masked) {
+                    debug!("Found {}", entry.display());
+                    by_name.insert(name.to_os_string(), entry);
+                }
+            }
+        }
+        by_name.into_values().collect()
     }
 
     /// Helper: set a config key only if the user hasn't explicitly set it
@@ -331,6 +328,36 @@ mod tests {
             }
         }
         Config { values }
+    }
+
+    // ── fragments ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn fragments_by_name_later_dir_wins_dev_null_masks() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = |name: &str| {
+            let d = root.path().join(name);
+            fs::create_dir_all(d.join("swap.conf.d")).unwrap();
+            d.to_str().unwrap().to_string()
+        };
+        let (lib, etc) = (dir("lib"), dir("etc"));
+        for (base, name) in [
+            (&lib, "b.conf"),
+            (&lib, "a.conf"),
+            (&etc, "b.conf"),
+            (&lib, "c.conf"),
+        ] {
+            fs::write(format!("{base}/swap.conf.d/{name}"), "").unwrap();
+        }
+        std::os::unix::fs::symlink("/dev/null", format!("{etc}/swap.conf.d/c.conf")).unwrap();
+        fs::create_dir(format!("{etc}/swap.conf.d/d.conf")).unwrap();
+
+        let found = Config::fragments(&[&lib, &etc]);
+        let want: Vec<PathBuf> = [(&lib, "a.conf"), (&etc, "b.conf"), (&etc, "c.conf")]
+            .iter()
+            .map(|(base, name)| PathBuf::from(format!("{base}/swap.conf.d/{name}")))
+            .collect();
+        assert_eq!(found, want);
     }
 
     // ── evaluate_simple_arithmetic ────────────────────────────────────────────

@@ -39,14 +39,15 @@ fi
 # The files the daemon reads, in its order (Config::load in src/config.rs):
 # the vendor defaults, swap.conf, then the swap.conf.d/*.conf fragments sorted
 # by name, where a fragment in a later directory of CONFIG_DIRS replaces a
-# same-named one in an earlier directory.
+# same-named one in an earlier directory. A symlink to /dev/null counts, so it
+# masks the fragment it replaces.
 config_files() {
     local dir file name
     local -A fragments=()
     CONFIG_FILES=("$VENDOR_CONFIG" "$CONFIG_FILE")
     for dir in "${CONFIG_DIRS[@]}"; do
         for file in "$dir"/swap.conf.d/*.conf; do
-            if [[ -f $file ]]; then
+            if [[ -f $file || $file -ef /dev/null ]]; then
                 fragments[${file##*/}]=$file
             fi
         done
