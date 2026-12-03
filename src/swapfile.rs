@@ -1195,12 +1195,15 @@ impl SwapFile {
     }
 
     /// Whether expansion waits: after a refused or failed allocation, or a file
-    /// that failed past it.
+    /// that failed past it. The urgent headroom file waits only the first step
+    /// of the backoff, the cooldown a success would impose: a formatter that
+    /// recovered must not leave it out for a minute.
     fn expansion_held(&self, urgent: bool) -> bool {
         expansion_paused(self.disk_full, urgent)
-            || self
-                .creation_retry
-                .is_some_and(|(at, wait)| at.elapsed() < wait)
+            || self.creation_retry.is_some_and(|(at, wait)| {
+                let wait = if urgent { CREATION_RETRY_MIN } else { wait };
+                at.elapsed() < wait
+            })
     }
 
     fn hold_creation_after_failure(&mut self) {
@@ -1356,6 +1359,11 @@ mod tests {
             return; // Boot too recent to go back five seconds.
         };
         swapfc.creation_retry = Some((old, CREATION_RETRY_MIN));
+        assert!(!swapfc.expansion_held(true));
+        // After failures in a row, routine files wait out the longer backoff;
+        // the urgent one only the first step.
+        swapfc.creation_retry = Some((old, DISK_FULL_RETRY));
+        assert!(swapfc.expansion_held(false));
         assert!(!swapfc.expansion_held(true));
     }
 
