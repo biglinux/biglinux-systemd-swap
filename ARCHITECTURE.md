@@ -133,7 +133,8 @@ sizes are `u64`, paths are `Path`, unit names are first run through
 |------------------|-------------------------------------|-----------------------------------------------------------------------|
 | `systemctl`      | `systemd.rs`                        | First arg is a hard-coded `SystemctlAction` enum variant.             |
 | `systemd-escape` | `systemd.rs`                        | Used to *produce* the safe unit name before further argv use.         |
-| `findmnt`        | `helpers.rs`                        | `-n -o FSTYPE --target <path>`; path is `Path::to_string_lossy`.      |
+| `findmnt`        | `helpers.rs`                        | `-n -o FSTYPE --target <path>`, or `-n -v -o SOURCE --target <path>` for the store's device; path is `Path::to_string_lossy`.      |
+| `lsblk`          | `helpers.rs`                        | `lsblk -n -d -o ROTA <device>`; device is the last line `findmnt` printed. |
 | `mkswap`         | `zram.rs`, `swapfile.rs`            | `mkswap [-L <label>] <path>`; path from the internal allocator.       |
 | `systemd-run`    | `systemd.rs`                        | `systemd-run --wait --quiet --collect -- swapon [--priority <i32>] [--discard] <path>`: swapon in the host mount namespace, before `daemon-reload`. |
 | `du`             | `main.rs`                           | `du -s --block-size=1 <swapfile-path>` (read-only, `status`).         |

@@ -195,12 +195,12 @@ pub fn get_fstype<P: AsRef<Path>>(path: P) -> Option<String> {
 /// the mount source. `None` when either tool gives no answer.
 pub fn is_rotational(path: &Path) -> Option<bool> {
     let path = path.to_string_lossy();
-    let source =
+    let sources =
         run_cmd_output(&["findmnt", "-n", "-v", "-o", "SOURCE", "--target", &path]).ok()?;
-    if source.is_empty() {
-        return None;
-    }
-    match run_cmd_output(&["lsblk", "-n", "-d", "-o", "ROTA", &source])
+    // Stacked mounts (the unit's ReadWritePaths= bind, an automount) print one
+    // line each, bottom first; the last one is the device the path reaches.
+    let source = sources.lines().rev().find(|line| !line.is_empty())?;
+    match run_cmd_output(&["lsblk", "-n", "-d", "-o", "ROTA", source])
         .ok()?
         .as_str()
     {
