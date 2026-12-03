@@ -592,7 +592,11 @@ impl ZramPool {
         // most needs the ceiling.
         self.share_mem_limit_across();
 
-        self.save_device_info()?;
+        // The devices are already swapping: failing here would send the caller
+        // to its zswap fallback with zram still live under it.
+        if let Err(e) = self.save_device_info() {
+            warn!("ZramPool: cannot record the devices: {}", e);
+        }
         crate::systemd::notify_status("ZramPool: initial devices ready");
         Ok(())
     }
