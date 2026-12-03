@@ -42,6 +42,12 @@ enum Commands {
     Status,
     /// Show recommended configuration for this system
     Autoconfig,
+    /// Print each KEY set in swap.conf and its drop-ins as KEY=VALUE, resolved
+    /// as the daemon reads it (before auto mode fills in its own values)
+    Config {
+        #[arg(required = true)]
+        keys: Vec<String>,
+    },
 }
 
 /// Swap strategy based on filesystem detection
@@ -71,6 +77,7 @@ fn main() {
         }
         Some(Commands::Status) => status(),
         Some(Commands::Autoconfig) => autoconfig(),
+        Some(Commands::Config { keys }) => print_config(&keys),
         None => {
             // No subcommand provided, show help
             use clap::CommandFactory;
@@ -673,6 +680,19 @@ fn status() -> Result<(), Box<dyn std::error::Error>> {
         println!("  none");
     }
 
+    Ok(())
+}
+
+/// The one reader of swap.conf: pre-systemd-swap asks this rather than
+/// parsing the files itself. Log lines start with a level, so a `KEY=` line is
+/// always a value; an unset key prints nothing.
+fn print_config(keys: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let config = Config::load()?;
+    for key in keys {
+        if let Some(value) = config.get_opt(key) {
+            println!("{}={}", key, value);
+        }
+    }
     Ok(())
 }
 

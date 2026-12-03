@@ -18,7 +18,7 @@ Single binary + library crate (`Cargo.toml`). One member, no workspace.
 | Path                         | Responsibility                                                                                  |
 |------------------------------|-------------------------------------------------------------------------------------------------|
 | `src/lib.rs`                 | Public re-exports, `SHUTDOWN` / `DRY_RUN` atomic flags, `#![deny(unsafe_code)]`.                |
-| `src/main.rs`                | clap CLI (`start`/`status`/`autoconfig`), mode dispatcher, signal handler, monitors.            |
+| `src/main.rs`                | clap CLI (`start`/`status`/`autoconfig`/`config`), mode dispatcher, signal handler, monitors.   |
 | `src/config.rs`              | Parses `/etc/systemd/swap.conf` + conf.d fragments, shell-style `${VAR}` + arithmetic expansion.|
 | `src/defaults.rs`            | Compile-time defaults (paths, MGLRU TTL, conservative fallbacks).                               |
 | `src/autoconfig.rs`          | `SystemCapabilities::detect()` → `RecommendedConfig`; picks `SwapMode` (ZramSwapfc / ZramOnly). |
@@ -34,7 +34,7 @@ Single binary + library crate (`Cargo.toml`). One member, no workspace.
 | `man/*`                      | `swap.conf(5)` and `systemd-swap(8)` man pages.                                                 |
 | `tests/*.rs`, `tests/stress/` | Unit/integration/CLI/boundaries; manual stress scripts (see §7).                               |
 | `tests/fstab_idempotent.bats`| bats test of the pre-systemd-swap shell helper's fstab append idempotency.                      |
-| `tests/config_get.bats`      | bats test that the pre-systemd-swap shell helper reads swap.conf and its drop-ins with the daemon's rules. |
+| `tests/read_config.bats`     | bats test that the pre-systemd-swap shell helper takes its settings from `systemd-swap config`. |
 | `pkgbuild/PKGBUILD`          | Arch packaging (BigLinux fork).                                                                 |
 
 ## 3. State machine + message flow
@@ -192,7 +192,7 @@ check `systemd_swap::is_dry_run()` as a second guard; the rest do not.
 | CLI smoke                   | `tests/cli.rs`                      | Spawns `CARGO_BIN_EXE_systemd-swap`, asserts exit codes / help output / unprivileged start. |
 | Stress on real hardware     | `tests/stress/`                     | Manual, on a test machine only: load phases under a sampler, counts write errors and OOM kills. |
 | Shell helper                | `tests/fstab_idempotent.bats`       | bats run of `src/pre-systemd-swap`; asserts repeated invocation is idempotent.              |
-| Shell helper config         | `tests/config_get.bats`             | `config_get` of `src/pre-systemd-swap` resolves keys as `Config::load` does: same files, same order. |
+| Shell helper config         | `tests/read_config.bats`            | `read_config` of `src/pre-systemd-swap` through the built binary under bwrap: file order, drop-ins, masking, expansion. |
 | Property / fuzz             | —                                   | Not currently present.                                                                      |
 | AT-SPI                      | —                                   | N/A (no GUI).                                                                               |
 

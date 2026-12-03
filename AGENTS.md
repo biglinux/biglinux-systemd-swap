@@ -15,7 +15,7 @@ cargo doc --no-deps --all-features --workspace   # RUSTDOCFLAGS=-D warnings in C
 cargo deny check advisories bans licenses sources
 cargo audit -D warnings
 cargo machete --with-metadata
-bats tests/*.bats                                 # bash helper: fstab idempotency, config reading
+cargo build && bats tests/*.bats                  # bash helper: fstab idempotency, config reading
 ```
 
 CI mirror: `.github/workflows/ci.yml` (jobs: shellcheck, fmt, clippy, test,
@@ -29,7 +29,7 @@ Behaviour under memory pressure is checked by hand on a test machine with
 | File | Responsibility |
 |------|----------------|
 | `lib.rs` | Re-exports, `SHUTDOWN`/`DRY_RUN` atomics and the shutdown pipe, `#![deny(unsafe_code)]` |
-| `main.rs` | clap CLI (`start`/`status`/`autoconfig`), mode dispatch, monitors |
+| `main.rs` | clap CLI (`start`/`status`/`autoconfig`/`config`), mode dispatch, monitors |
 | `config.rs` | `swap.conf` parser, `${VAR}` + `$(( … ))` expansion (no shell) |
 | `defaults.rs` | Compile-time defaults (paths, MGLRU TTL, fallbacks) |
 | `autoconfig.rs` | Hardware detect → `RecommendedConfig` → `SwapMode` |

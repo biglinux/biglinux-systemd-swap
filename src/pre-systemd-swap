@@ -28,70 +28,42 @@ log_info() {
 # Configuration Parsing
 # =============================================================================
 
-CONFIG_FILE="/etc/systemd/swap.conf"
-VENDOR_CONFIG="/usr/share/systemd-swap/swap-default.conf"
-CONFIG_DIRS=(/usr/lib/systemd /run/systemd /etc/systemd)
+SYSTEMD_SWAP=/usr/bin/systemd-swap
 
-if [[ ! -f "$CONFIG_FILE" ]]; then
-    die "Configuration file not found: $CONFIG_FILE"
+# Set swap_mode and swapfcpath from the daemon binary, the one reader of
+# swap.conf: its file order, drop-ins, masking and ${VAR}/$(( )) expansion.
+# Its log lines start with a level, so only KEY= lines are values. The daemon
+# reads only swapfile_path; a legacy swapfc_path line is ignored by both.
+read_config() {
+    local output line
+    swap_mode=""
+    swapfcpath=""
+    output=$("$SYSTEMD_SWAP" config swap_mode swapfile_path) || return 1
+    while IFS= read -r line; do
+        case $line in
+            swap_mode=*) swap_mode=${line#*=} ;;
+            swapfile_path=*) swapfcpath=${line#*=} ;;
+        esac
+    done <<< "$output"
+}
+
+# swap_mode decides whether swapfile_path is used at all. Only disabled leaves
+# it unused: zram mode keeps its writeback stores there, and auto is resolved
+# by the daemon at runtime. The daemon matches the mode case-insensitively.
+#
+# Without the settings the directory could be the wrong one, so it is left
+# alone and the rest of this script still runs. The daemon then finds the
+# directory as earlier boots left it; one that does not exist stays read-only
+# under the daemon's ProtectSystem=strict, and it runs zram only.
+if read_config; then
+    case "${swap_mode,,}" in
+        disabled) swapfile_subvol_needed=0 ;;
+        *)        swapfile_subvol_needed=1 ;;
+    esac
+else
+    printf 'WARN: %s\n' "cannot read swap.conf through $SYSTEMD_SWAP; leaving the swap directory alone" >&2
+    swapfile_subvol_needed=0
 fi
-
-# The files the daemon reads, in its order (Config::load in src/config.rs):
-# the vendor defaults, swap.conf, then the swap.conf.d/*.conf fragments sorted
-# by name, where a fragment in a later directory of CONFIG_DIRS replaces a
-# same-named one in an earlier directory. A symlink to /dev/null counts, so it
-# masks the fragment it replaces.
-config_files() {
-    local dir file name
-    local -A fragments=()
-    CONFIG_FILES=("$VENDOR_CONFIG" "$CONFIG_FILE")
-    for dir in "${CONFIG_DIRS[@]}"; do
-        for file in "$dir"/swap.conf.d/*.conf; do
-            if [[ -f $file || $file -ef /dev/null ]]; then
-                fragments[${file##*/}]=$file
-            fi
-        done
-    done
-    while IFS= read -r name; do
-        if [[ -n $name ]]; then
-            CONFIG_FILES+=("${fragments[$name]}")
-        fi
-    done < <(printf '%s\n' "${!fragments[@]}" | LC_ALL=C sort)
-}
-
-# Read the value of a config key with the daemon's rules
-# (Config::parse_config in src/config.rs): spaces around the key and the = are
-# ignored, the last assignment across CONFIG_FILES wins. grep -s skips a file
-# that does not exist, and || true keeps set -e from aborting on no match.
-# cut -d'#' strips inline comments and read trims surrounding whitespace.
-# Internal whitespace is preserved so it can be rejected rather than silently
-# closed up.
-config_get() {
-    local raw value
-    raw=$(grep -hsE "^[[:space:]]*($1)[[:space:]]*=" "${CONFIG_FILES[@]}" \
-        | tail -n 1 \
-        | cut -d'=' -f2- \
-        | cut -d'#' -f1 || true)
-    read -r value <<< "$raw"
-    printf '%s' "$value"
-}
-
-config_files
-
-# swap_mode is read first because it decides whether swapfile_path is used at
-# all. Only disabled leaves it unused: zram mode keeps its writeback stores
-# there, and auto is resolved by the daemon at runtime. The daemon matches the
-# mode case-insensitively.
-swap_mode=$(config_get "swap_mode")
-
-case "${swap_mode,,}" in
-    disabled) swapfile_subvol_needed=0 ;;
-    *)        swapfile_subvol_needed=1 ;;
-esac
-
-# The daemon reads only swapfile_path; a legacy swapfc_path line is ignored by
-# both.
-swapfcpath=$(config_get "swapfile_path")
 
 if [[ -z "$swapfcpath" ]]; then
     # Default path mirrors defaults::SWAPFILE_PATH in src/defaults.rs
@@ -110,12 +82,6 @@ if [[ "$swapfile_subvol_needed" == "1" ]]; then
 
     if [[ "$swapfcpath" == *[[:space:]]* ]]; then
         die "swapfile_path must not contain whitespace, got: $swapfcpath"
-    fi
-
-    # The daemon expands $VAR and ${VAR} from its own environment, which this
-    # script cannot reproduce, so the two would prepare different directories.
-    if [[ "$swapfcpath" == *'$'* ]]; then
-        die "swapfile_path must not contain \$, got: $swapfcpath"
     fi
 
     # The path without its leading and trailing slashes, as the daemon reads it.
