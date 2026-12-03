@@ -139,7 +139,10 @@ fstype=$(lsblk -fno FSTYPE "$rootpartition" 2>/dev/null || printf '%s\n' "unknow
 subvolume=0
 if [[ "$fstype" == "btrfs" ]]; then
     if [[ -z "$swapfcfolder" ]]; then
-        log_info "swap_mode=disabled uses no swap directory, skipping subvolume setup"
+        # Also empty when read_config failed, which has warned already.
+        if [[ "${swap_mode,,}" == "disabled" ]]; then
+            log_info "swap_mode=disabled uses no swap directory, skipping subvolume setup"
+        fi
     elif [[ "$swapfcfolder" == */* ]]; then
         log_info "swapfile_path=$swapfcpath is not a top-level directory, skipping the btrfs subvolume"
     elif ! command -v btrfs >/dev/null; then
