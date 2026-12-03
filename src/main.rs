@@ -118,11 +118,18 @@ fn start_zswap_monitor() {
 
         let mut last_wb_pages: u64 = 0;
         let mut last_pool_limit: u64 = 0;
+        // A pool that holds still would log the same line twice a minute.
+        let mut last_summary = String::new();
 
         loop {
             match zswap::get_status() {
                 Some(status) => {
-                    status.log_summary();
+                    if let Some(summary) = status.summary() {
+                        if summary != last_summary {
+                            info!("{}", summary);
+                            last_summary = summary;
+                        }
+                    }
 
                     // Warn if zswap shrinker is writing back pages rapidly
                     if status.written_back_pages > last_wb_pages + 1000 {

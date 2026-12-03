@@ -304,15 +304,15 @@ impl ZswapStatus {
         original_bytes as f64 / self.pool_size as f64
     }
 
-    /// Log a summary of the current status
-    pub fn log_summary(&self) {
+    /// One line on the pool, or None while zswap is disabled.
+    pub fn summary(&self) -> Option<String> {
         if !self.enabled {
-            return;
+            return None;
         }
         let pool_mb = self.pool_size / (1024 * 1024);
         let page_size = crate::meminfo::get_page_size();
         let stored_mb = (self.stored_pages * page_size) / (1024 * 1024);
-        info!(
+        Some(format!(
             "Zswap: pool={}MB ({}% of RAM), stored={}MB, ratio={:.2}x, wb={}, rejects={}/{}/{}",
             pool_mb,
             self.ram_usage_percent() as u32,
@@ -322,10 +322,7 @@ impl ZswapStatus {
             self.reject_compress_fail,
             self.reject_compress_poor,
             self.reject_reclaim_fail,
-        );
-        if self.pool_limit_hit > 0 {
-            warn!("Zswap: pool limit hit {} time(s)", self.pool_limit_hit);
-        }
+        ))
     }
 }
 

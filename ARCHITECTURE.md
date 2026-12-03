@@ -103,7 +103,7 @@ loop that watches `/proc/meminfo` and `SHUTDOWN`.
 
 No async runtime. Concurrency is `std::thread`:
 
-- `main.rs::start_zswap_monitor` — background thread logging zswap stats every 30 s.
+- `main.rs::start_zswap_monitor` — background thread reading zswap stats every 30 s and logging them when they change.
 - `main.rs::spawn_zram_pool` — `ZramPool::run_monitor` on a background thread
   (zram+swapfile and manual modes; zram-only runs it on the main thread).
 - `helpers.rs` — `FS_TYPE_CACHE` (`OnceLock<Mutex<HashMap<…>>>`) guards the
