@@ -1922,8 +1922,12 @@ pub fn get_zram_stats() -> Option<ZramStats> {
         return None;
     }
 
-    let info = std::fs::read_to_string(&device_info).ok()?;
+    sum_device_stats(&std::fs::read_to_string(&device_info).ok()?)
+}
 
+/// Stats summed over the devices `save_device_info` listed, skipping one
+/// that is gone, or None when none is left.
+fn sum_device_stats(info: &str) -> Option<ZramStats> {
     // New multi-device format: sections separated by "---"
     let sections: Vec<&str> = info.split("---").collect();
     let mut total_orig: u64 = 0;
@@ -1941,11 +1945,12 @@ pub fn get_zram_stats() -> Option<ZramStats> {
         }
         let sysfs = lines[1].trim();
         let disksize_path = format!("{}/disksize", sysfs);
-        let disksize: u64 = std::fs::read_to_string(&disksize_path)
-            .ok()?
-            .trim()
-            .parse()
-            .ok()?;
+        let Some(disksize) = std::fs::read_to_string(&disksize_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        else {
+            continue;
+        };
 
         if let Some(stats) = get_device_stats(sysfs, disksize) {
             total_orig += stats.orig_data_size;
@@ -2066,6 +2071,20 @@ mod tests {
                 writeback_usable: true,
             },
         )
+    }
+
+    #[test]
+    fn device_stats_skip_a_device_that_is_gone() {
+        let (dir, pool) = quota_pool(&[(3, 1, 8)], 16);
+        let live = &pool.devices[0].sysfs_path;
+        std::fs::write(format!("{live}/disksize"), (8 * 4096).to_string()).unwrap();
+        let gone = dir.path().join("removed");
+        let info = format!("/dev/zram9\n{}\n---\n/dev/zram0\n{live}", gone.display());
+        let stats = sum_device_stats(&info).unwrap();
+        let page = crate::meminfo::get_page_size();
+        assert_eq!(stats.orig_data_size, 3 * page);
+        assert_eq!(stats.disksize, 8 * 4096);
+        assert!(sum_device_stats(&format!("/dev/zram9\n{}", gone.display())).is_none());
     }
 
     fn limits_in_pages(pool: &ZramPool) -> Vec<u64> {
