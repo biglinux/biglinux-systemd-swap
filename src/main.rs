@@ -14,7 +14,7 @@ use systemd_swap::autoconfig::{RecommendedConfig, SwapMode as AutoSwapMode, Syst
 use systemd_swap::config::{Config, WORK_DIR};
 use systemd_swap::defaults;
 use systemd_swap::helpers::{am_i_root, makedirs};
-use systemd_swap::meminfo::get_mem_stats;
+use systemd_swap::meminfo::MemInfo;
 use systemd_swap::swapfile::SwapFile;
 use systemd_swap::systemd::notify_ready;
 use systemd_swap::zswap::ZswapBackup;
@@ -602,38 +602,32 @@ fn format_size(bytes: u64) -> String {
 
 /// Show swap status
 fn status() -> Result<(), Box<dyn std::error::Error>> {
-    let swap_stats = get_mem_stats(&["SwapTotal", "SwapFree"])?;
-    let swap_total = swap_stats["SwapTotal"];
-    let swap_free = swap_stats["SwapFree"];
-    let kernel_swap_used = swap_total.saturating_sub(swap_free);
-
-    // Collect zswap usage once (used in both Zswap and Swap sections)
-    let swap_usage = systemd_swap::meminfo::get_effective_swap_usage().ok();
+    let mem = MemInfo::read()?;
+    let swap_total = mem.swap_total;
+    let kernel_swap_used = swap_total.saturating_sub(mem.swap_free);
 
     // --- Zswap ---
     if let Some(zswap) = systemd_swap::zswap::get_status() {
         if zswap.enabled {
             println!("Zswap ({}):", zswap.compressor);
             println!("  Pool limit:    {}% of RAM", zswap.max_pool_percent);
-            if let Some(ref usage) = swap_usage {
-                if usage.zswap_active {
-                    let original = usage.zswapped_original_bytes;
-                    let compressed = usage.zswap_pool_bytes;
-                    let ratio = if compressed > 0 {
-                        original as f64 / compressed as f64
-                    } else {
-                        0.0
-                    };
-                    println!(
-                        "  Stored data:   {} → {} compressed ({:.1}x ratio)",
-                        format_size(original),
-                        format_size(compressed),
-                        ratio
-                    );
-                    println!("  Pool fill:     {}%", usage.zswap_pool_percent);
+            if mem.zswap_active() {
+                let original = mem.zswapped_bytes;
+                let compressed = mem.zswap_pool_bytes;
+                let ratio = if compressed > 0 {
+                    original as f64 / compressed as f64
                 } else {
-                    println!("  Pool:          empty");
-                }
+                    0.0
+                };
+                println!(
+                    "  Stored data:   {} → {} compressed ({:.1}x ratio)",
+                    format_size(original),
+                    format_size(compressed),
+                    ratio
+                );
+                println!("  Pool fill:     {}%", mem.zswap_pool_percent());
+            } else {
+                println!("  Pool:          empty");
             }
         }
     }
@@ -717,11 +711,7 @@ fn status() -> Result<(), Box<dyn std::error::Error>> {
         println!("  Total:         {}", format_size(swap_total));
 
         // Used = In zswap + Disk usage (when zswap active), else kernel metric
-        let zswap_stored = swap_usage
-            .as_ref()
-            .filter(|u| u.zswap_active)
-            .map(|u| u.zswapped_original_bytes)
-            .unwrap_or(0);
+        let zswap_stored = mem.zswapped_bytes;
         let du_bytes = disk_used.unwrap_or(0);
         let swap_used = if zswap_stored > 0 {
             zswap_stored + du_bytes
@@ -733,14 +723,12 @@ fn status() -> Result<(), Box<dyn std::error::Error>> {
         println!("  Used:          {} ({:.0}%)", format_size(swap_used), pct);
 
         // Breakdown: In zswap + On disk
-        if let Some(ref usage) = swap_usage {
-            if usage.zswap_active && swap_used > 0 {
-                println!(
-                    "  In zswap:      {} (compressed to {} in RAM)",
-                    format_size(usage.zswapped_original_bytes),
-                    format_size(usage.zswap_pool_bytes)
-                );
-            }
+        if mem.zswap_active() && swap_used > 0 {
+            println!(
+                "  In zswap:      {} (compressed to {} in RAM)",
+                format_size(mem.zswapped_bytes),
+                format_size(mem.zswap_pool_bytes)
+            );
         }
         if du_bytes > 0 && swap_used > 0 {
             println!("  Disk allocated: {}", format_size(du_bytes));

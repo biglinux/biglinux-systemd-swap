@@ -13,9 +13,7 @@ use crate::defaults;
 use crate::helpers::{
     force_remove, get_fstype, makedirs, parse_size as parse_size_shared, run_cmd_output,
 };
-use crate::meminfo::{
-    get_effective_swap_usage, get_free_ram_percent, get_free_swap_percent_effective,
-};
+use crate::meminfo::MemInfo;
 use crate::systemd::{activate_swap, gen_swap_unit, notify_ready, notify_status, swapoff};
 use crate::{debug, info, is_shutdown, warn};
 
@@ -704,7 +702,7 @@ impl SwapFile {
         // swaps anything off, so it can land under load: measured on the
         // notebook, file #2 went at 4% free RAM and the emergency path created
         // it again seconds later.
-        let free_ram = get_free_ram_percent().unwrap_or(100);
+        let free_ram = MemInfo::read().map_or(100, |m| m.free_ram_percent());
         if free_ram <= self.config.free_ram_perc {
             return;
         }
@@ -789,13 +787,12 @@ impl SwapFile {
 
             // Use zswap-aware swap calculation: pages in zswap RAM pool
             // are NOT consuming disk swap, so don't count them as "used"
-            let free_swap = get_free_swap_percent_effective().unwrap_or(100);
-            let free_ram = get_free_ram_percent().unwrap_or(100);
+            let usage = MemInfo::read().ok();
+            let free_swap = usage.map_or(100, |m| m.free_swap_percent_effective());
+            let free_ram = usage.map_or(100, |m| m.free_ram_percent());
 
             // Get individual file statistics from /proc/swaps
             let swap_files = self.get_swapfiles_info();
-
-            let usage = get_effective_swap_usage().ok();
 
             // How full OUR files are, from their own /proc/swaps rows.
             //

@@ -1620,10 +1620,8 @@ impl ZramPool {
         if free_slots <= backable_bytes(budget, stats.total_phys_used).saturating_add(slack) {
             return false;
         }
-        crate::meminfo::get_mem_stats(&["MemAvailable"])
-            .ok()
-            .and_then(|m| m.get("MemAvailable").copied())
-            .is_some_and(|available| last.orig_data_size.saturating_mul(2) <= available)
+        crate::meminfo::MemInfo::read()
+            .is_ok_and(|m| last.orig_data_size.saturating_mul(2) <= m.mem_available)
     }
 
     /// Single non-blocking swapoff attempt for a device at the given index.
