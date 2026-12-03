@@ -37,14 +37,14 @@ pub fn is_available() -> bool {
     Path::new(ZSWAP_MODULE).is_dir()
 }
 
+/// A boolean module parameter as the kernel prints it.
+fn param_is_set(value: &str) -> bool {
+    matches!(value.trim(), "Y" | "1")
+}
+
 /// Check if zswap is currently enabled
 pub fn is_enabled() -> bool {
-    let enabled_path = format!("{}/enabled", ZSWAP_PARAMS);
-    if let Ok(content) = read_file(&enabled_path) {
-        let value = content.trim();
-        return value == "Y" || value == "1";
-    }
-    false
+    read_file(format!("{}/enabled", ZSWAP_PARAMS)).is_ok_and(|v| param_is_set(&v))
 }
 
 /// Enable or disable zswap
@@ -210,7 +210,7 @@ pub fn get_status() -> Option<ZswapStatus> {
 
     // Read parameters
     if let Ok(v) = read_file(params_dir.join("enabled")) {
-        status.enabled = v.trim() == "Y" || v.trim() == "1";
+        status.enabled = param_is_set(&v);
     }
     if let Ok(v) = read_file(params_dir.join("compressor")) {
         status.compressor = v.trim().to_string();
@@ -222,7 +222,7 @@ pub fn get_status() -> Option<ZswapStatus> {
         status.max_pool_percent = v.trim().parse().unwrap_or(20);
     }
     if let Ok(v) = read_file(params_dir.join("shrinker_enabled")) {
-        status.shrinker_enabled = v.trim() == "Y" || v.trim() == "1";
+        status.shrinker_enabled = param_is_set(&v);
     }
     if let Ok(v) = read_file(params_dir.join("accept_threshold_percent")) {
         status.accept_threshold_percent = v.trim().parse().unwrap_or(90);
