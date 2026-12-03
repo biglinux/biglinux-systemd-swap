@@ -8,6 +8,8 @@
 # Run manually, after `cargo build`:
 #   bats tests/read_config.bats
 
+bats_require_minimum_version 1.5.0
+
 setup() {
     REPO="$(cd "${BATS_TEST_DIRNAME}/.." && pwd)"
     BIN="${SYSTEMD_SWAP_TEST_BIN:-$REPO/target/debug/systemd-swap}"
@@ -102,4 +104,13 @@ teardown() {
     SYSTEMD_SWAP=false
     run read_config
     [ "$status" -ne 0 ]
+}
+
+@test "read_config: systemd-swap config prints only the values" {
+    printf '%s\n' 'swap_mode=auto' > "$VENDOR_CONFIG"
+    printf '%s\n' 'swapfile_path=/fastswap' > "$CONFIG_FILE"
+    printf '%s\n' 'zram_alg=lz4' > "${CONFIG_DIRS[0]}/swap.conf.d/a.conf"
+    run --separate-stderr systemd_swap_in_root config swapfile_path swap_mode unset_key
+    [ "$status" -eq 0 ]
+    [ "$output" = $'swapfile_path=/fastswap\nswap_mode=auto' ]
 }

@@ -684,8 +684,7 @@ fn status() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// The one reader of swap.conf: pre-systemd-swap asks this rather than
-/// parsing the files itself. Log lines start with a level, so a `KEY=` line is
-/// always a value; an unset key prints nothing.
+/// parsing the files itself. An unset key prints nothing.
 fn print_config(keys: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::load()?;
     for key in keys {

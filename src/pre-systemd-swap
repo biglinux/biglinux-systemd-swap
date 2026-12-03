@@ -32,8 +32,8 @@ SYSTEMD_SWAP=/usr/bin/systemd-swap
 
 # Set swap_mode and swapfcpath from the daemon binary, the one reader of
 # swap.conf: its file order, drop-ins, masking and ${VAR}/$(( )) expansion.
-# Its log lines start with a level, so only KEY= lines are values. The daemon
-# reads only swapfile_path; a legacy swapfc_path line is ignored by both.
+# The daemon reads only swapfile_path; a legacy swapfc_path line is ignored by
+# both.
 read_config() {
     local output line
     swap_mode=""

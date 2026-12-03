@@ -65,7 +65,7 @@ impl Config {
             .filter(|path| path.exists())
             .chain(Self::fragments(&[VEN_SYSD, RUN_SYSD, ETC_SYSD]));
         for path in files {
-            info!("Load: {}", path.display());
+            debug!("Load: {}", path.display());
             match Self::parse_config(&path, &system_vars) {
                 Ok(cfg) => values.extend(cfg),
                 Err(e) => warn!("Could not load {}: {}", path.display(), e),
