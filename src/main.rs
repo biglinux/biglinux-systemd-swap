@@ -24,8 +24,6 @@ use systemd_swap::{error, info, request_shutdown, warn};
 #[command(about = "Dynamic swap management for zram, zswap, and swap files")]
 #[command(version)]
 struct Cli {
-    // caveman: global --dry-run. prints plan, no mutations.
-    // applies to start and downstream modprobe/fstab/sysfs writes.
     /// Show what would be done without mutating the system
     #[arg(long, global = true)]
     dry_run: bool,
@@ -63,8 +61,7 @@ enum SwapMode {
 
 fn main() {
     let cli = Cli::parse();
-    // caveman: propagate dry-run to lib-level flag so deep call sites
-    // (zram sysfs writes, writeback) can short-circuit.
+    // The zram leaves read it as a second guard; see `is_dry_run`.
     systemd_swap::set_dry_run(cli.dry_run);
 
     let result = match cli.command {
@@ -194,8 +191,8 @@ fn configure_mglru(config: &Config) {
     }
 }
 
-/// caveman: dry-run plan. mirrors start() resolution path but never touches
-/// /sys, /proc, modprobe, swapon, fstab, or systemd. read-only detection only.
+/// The plan `start` would follow, from read-only detection: resolves the mode
+/// as `start` does and writes nothing.
 fn dry_run_plan() -> Result<(), Box<dyn std::error::Error>> {
     println!("[dry-run] no system state will be modified");
 
