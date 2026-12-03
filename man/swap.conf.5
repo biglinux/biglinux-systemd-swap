@@ -107,7 +107,9 @@ the service unit's ReadWritePaths=.
 .IP zram_writeback_threshold=
 Only write back while the pool holds more than this percentage of
 .B zram_mem_limit
-(default 20).
+(default 80). No store is created when
+.B zram_writeback_path
+is on a rotational disk.
 .IP zram_writeback_idle=
 Seconds a page must go untouched to qualify (default 3600).
 .IP zram_writeback_interval=

@@ -885,6 +885,18 @@ impl ZramPool {
         if size == 0 {
             return;
         }
+        // A page read back from the store is one synchronous 4 KiB read, and the
+        // sparse store scatters them across the disk: on a hard disk a 400 MB
+        // program took 13 minutes to come back from it, against 1.6 s from zram.
+        // Pages that do not fit in zram go to swapfc's preallocated files instead.
+        if crate::helpers::is_rotational(&self.config.writeback_path) == Some(true) {
+            info!(
+                "ZramPool: zram{} gets no writeback store: {} is on a rotational disk",
+                id,
+                self.config.writeback_path.display()
+            );
+            return;
+        }
         if crate::is_dry_run() {
             info!(
                 "[dry-run] would: back zram{} with a {}MB writeback store",

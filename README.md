@@ -56,6 +56,9 @@ Each zram device uses:
 - **Reserve**: expansion commits 65% of that ceiling. When churn eats into the
   rest — compressible pages leaving free slots behind without the RAM to back
   them — incompressible pages are written to the writeback store on disk
+- **Writeback**: idle pages go to the store only once the pool holds 80% of
+  its budget, and a pool on a rotational disk gets no store at all: a page read
+  back from it is one random disk read
 - **Priority**: 32767 for the first device, one less for each later one
   (kernel uses zram before disk swap)
 

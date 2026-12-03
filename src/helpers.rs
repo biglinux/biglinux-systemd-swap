@@ -191,6 +191,25 @@ pub fn get_fstype<P: AsRef<Path>>(path: P) -> Option<String> {
     }
 }
 
+/// Whether the block device under `path` is rotational, from lsblk's ROTA of
+/// the mount source. `None` when either tool gives no answer.
+pub fn is_rotational(path: &Path) -> Option<bool> {
+    let path = path.to_string_lossy();
+    let source =
+        run_cmd_output(&["findmnt", "-n", "-v", "-o", "SOURCE", "--target", &path]).ok()?;
+    if source.is_empty() {
+        return None;
+    }
+    match run_cmd_output(&["lsblk", "-n", "-d", "-o", "ROTA", &source])
+        .ok()?
+        .as_str()
+    {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
 /// Common size-unit constants
 pub const KB: u64 = 1024;
 pub const MB: u64 = 1024 * KB;
