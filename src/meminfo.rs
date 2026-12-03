@@ -123,6 +123,43 @@ impl MemInfo {
     }
 }
 
+/// One row of `/proc/swaps`, sizes in bytes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SwapArea {
+    /// The path as seen from the mount namespace that ran swapon.
+    pub name: String,
+    pub size_bytes: u64,
+    pub used_bytes: u64,
+    pub priority: i32,
+}
+
+/// The active swap areas, in the kernel's order; empty when `/proc/swaps`
+/// cannot be read.
+pub fn active_swaps() -> Vec<SwapArea> {
+    std::fs::read_to_string("/proc/swaps").map_or_else(|_| Vec::new(), |text| parse_swaps(&text))
+}
+
+fn parse_swaps(text: &str) -> Vec<SwapArea> {
+    // Filename Type Size Used Priority, sizes in KiB, after one header line.
+    text.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let name = fields.next()?.to_string();
+            let _kind = fields.next()?;
+            let size_kib: u64 = fields.next()?.parse().ok()?;
+            let used_kib: u64 = fields.next()?.parse().ok()?;
+            let priority = fields.next()?.parse().ok()?;
+            Some(SwapArea {
+                name,
+                size_bytes: size_kib.saturating_mul(1024),
+                used_bytes: used_kib.saturating_mul(1024),
+                priority,
+            })
+        })
+        .collect()
+}
+
 /// Get total RAM in bytes
 pub fn get_ram_size() -> Result<u64> {
     Ok(MemInfo::read()?.mem_total)
@@ -337,6 +374,35 @@ mod tests {
         let mut b = Backoff::new(std::time::Duration::from_secs(5), &pressure);
         assert_eq!(b.next(true).as_secs(), 5);
         assert_eq!(b.next(true).as_secs(), 5);
+    }
+
+    /// Oracle: proc(5) and a /proc/swaps captured on a host with a zram
+    /// device and a swap file.
+    #[test]
+    fn swaps_rows_parse_in_bytes() {
+        let text = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n\
+                    /dev/zram0                              partition\t7864316\t\t1024\t\t32767\n\
+                    /1                                      file\t\t524284\t\t0\t\t-2\n\
+                    /broken file\n";
+        let swaps = parse_swaps(text);
+        assert_eq!(
+            swaps,
+            [
+                SwapArea {
+                    name: "/dev/zram0".into(),
+                    size_bytes: 7_864_316 * 1024,
+                    used_bytes: 1024 * 1024,
+                    priority: 32767,
+                },
+                SwapArea {
+                    name: "/1".into(),
+                    size_bytes: 524_284 * 1024,
+                    used_bytes: 0,
+                    priority: -2,
+                },
+            ]
+        );
+        assert!(parse_swaps("Filename Type Size Used Priority\n").is_empty());
     }
 
     /// Oracle: proc(5), values in kB scaled by hand.

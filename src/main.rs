@@ -654,34 +654,11 @@ fn status() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Parse swapon for individual file details (needed early for du calculation)
-    struct SwapEntry {
-        name: String,
-        size: u64,
-        used: u64,
-    }
-
-    let mut files: Vec<SwapEntry> = Vec::new();
-
-    if let Ok(output) = Command::new("swapon")
-        .args(["--raw", "--noheadings", "--bytes"])
-        .stdout(Stdio::piped())
-        .output()
-    {
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.len() >= 4 {
-                let name = fields[0];
-                if name.contains("swapfile") {
-                    files.push(SwapEntry {
-                        name: name.to_string(),
-                        size: fields[2].parse().unwrap_or(0),
-                        used: fields[3].parse().unwrap_or(0),
-                    });
-                }
-            }
-        }
-    }
+    // Individual file details (needed early for du calculation)
+    let files: Vec<_> = systemd_swap::meminfo::active_swaps()
+        .into_iter()
+        .filter(|swap| swap.name.contains("swapfile"))
+        .collect();
 
     // Actual disk usage (sparse/NOCOW files: real blocks, not apparent size)
     let disk_used = if !files.is_empty() {
@@ -735,7 +712,7 @@ fn status() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         if !files.is_empty() {
-            let file_total: u64 = files.iter().map(|f| f.size).sum();
+            let file_total: u64 = files.iter().map(|f| f.size_bytes).sum();
             println!(
                 "\n  Swap files:    {} ({} capacity)",
                 files.len(),
@@ -750,8 +727,8 @@ fn status() -> Result<(), Box<dyn std::error::Error>> {
                 println!(
                     "  {:<24} {:>12} {:>12}",
                     f.name,
-                    format_size(f.size),
-                    format_size(f.used)
+                    format_size(f.size_bytes),
+                    format_size(f.used_bytes)
                 );
             }
         }

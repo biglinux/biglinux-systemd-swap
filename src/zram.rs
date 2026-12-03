@@ -589,6 +589,7 @@ impl ZramPool {
     /// Returns the number of devices adopted.
     fn adopt_existing_devices(&mut self) -> usize {
         let mut adopted: Vec<(i32, ZramDevice)> = Vec::new();
+        let swaps = crate::meminfo::active_swaps();
         // Scan /sys/block/zram* for active devices
         let Ok(entries) = std::fs::read_dir("/sys/block") else {
             return 0;
@@ -624,23 +625,18 @@ impl ZramPool {
             // Check if it's an active swap device via /proc/swaps.
             // Use exact field match — substring matching would confuse
             // /dev/zram1 with /dev/zram10.
-            let Ok(swaps) = std::fs::read_to_string("/proc/swaps") else {
-                continue;
-            };
             // A device a previous instance activated reads `/zram1`: the
             // kernel prints the path relative to the /dev mount of the
             // namespace that ran swapon, and that namespace ended with it.
             let relative_path = format!("/zram{}", id);
-            // Priority is the fifth field. It orders the pool: the RAM split
-            // and contraction both assume `devices` runs from the device the
-            // kernel writes first to the one it writes last.
-            let Some(priority) = swaps.lines().skip(1).find_map(|line| {
-                let fields: Vec<&str> = line.split_whitespace().collect();
-                let name = fields.first().copied();
-                (name == Some(dev_path.as_str()) || name == Some(relative_path.as_str()))
-                    .then(|| fields.get(4)?.parse::<i32>().ok())
-                    .flatten()
-            }) else {
+            // Priority orders the pool: the RAM split and contraction both
+            // assume `devices` runs from the device the kernel writes first
+            // to the one it writes last.
+            let Some(priority) = swaps
+                .iter()
+                .find(|s| s.name == dev_path || s.name == relative_path)
+                .map(|s| s.priority)
+            else {
                 continue;
             };
 

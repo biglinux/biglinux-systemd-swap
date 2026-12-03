@@ -484,42 +484,27 @@ impl SwapFile {
     fn get_swapfiles_info(&self) -> Vec<SwapFileInfo> {
         let mut files = Vec::new();
 
-        let content = match std::fs::read_to_string("/proc/swaps") {
-            Ok(c) => c,
-            Err(_) => return files,
-        };
-
-        // Skip header: Filename Type Size Used Priority
-        for line in content.lines().skip(1) {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.len() < 5 {
-                continue;
-            }
-
+        for swap in crate::meminfo::active_swaps() {
             // The kernel prints the path as seen from the mount namespace
             // that ran swapon. Our swapon runs in this unit's namespace, where
             // the swap directory is a mount of its own, so a file a previous
             // instance activated reads `/1` once that instance has exited.
             // Without this the next instance saw none of its files, called
             // them stale and could neither delete nor recreate them.
-            let mut path = PathBuf::from(fields[0]);
+            let mut path = PathBuf::from(&swap.name);
             if !path.starts_with(&self.config.path) {
-                let name = fields[0].trim_start_matches('/');
+                let name = swap.name.trim_start_matches('/');
                 if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
                     continue; // not ours: only our files are numbered
                 }
                 path = self.config.path.join(name);
             }
 
-            let size_kb: u64 = fields[2].parse().unwrap_or(0);
-            let used_kb: u64 = fields[3].parse().unwrap_or(0);
-            let priority: i32 = fields[4].parse().unwrap_or(0);
-
             files.push(SwapFileInfo {
                 path,
-                size_bytes: size_kb * 1024,
-                used_bytes: used_kb * 1024,
-                priority,
+                size_bytes: swap.size_bytes,
+                used_bytes: swap.used_bytes,
+                priority: swap.priority,
             });
         }
 
