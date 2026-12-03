@@ -161,8 +161,10 @@ pub fn start(config: &Config) -> Result<()> {
     }
 
     // Now enable zswap if requested
+    // Unset means on: zswap mode turns zswap on unless told otherwise. A set
+    // value reads as everywhere else, so manual mode's gate and this agree.
     let should_enable =
-        enabled == "1" || enabled.to_lowercase() == "y" || enabled.to_lowercase() == "yes";
+        config.get_opt("zswap_enabled").is_none() || config.get_bool("zswap_enabled");
     if should_enable {
         if let Err(e) = set_enabled(true) {
             error!("Failed to enable zswap: {}", e);
