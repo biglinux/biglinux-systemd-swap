@@ -500,6 +500,8 @@ pub struct ZramPool {
     /// Cleared for good once the kernel refuses an age-based `idle` mark, which
     /// is the only signal that it was built without CONFIG_ZRAM_TRACK_ENTRY_ACTIME.
     writeback_usable: bool,
+    /// Whether `writeback_path` sits on a rotational disk, asked once.
+    store_on_rotational: std::cell::OnceCell<bool>,
 }
 
 impl ZramPool {
@@ -530,6 +532,7 @@ impl ZramPool {
             low_util_since: None,
             last_writeback: None,
             writeback_usable: true,
+            store_on_rotational: std::cell::OnceCell::new(),
         })
     }
 
@@ -889,7 +892,10 @@ impl ZramPool {
         // sparse store scatters them across the disk: on a hard disk a 400 MB
         // program took 13 minutes to come back from it, against 1.6 s from zram.
         // Pages that do not fit in zram go to swapfc's preallocated files instead.
-        if crate::helpers::is_rotational(&self.config.writeback_path) == Some(true) {
+        let rotational = *self.store_on_rotational.get_or_init(|| {
+            crate::helpers::is_rotational(&self.config.writeback_path) == Some(true)
+        });
+        if rotational {
             info!(
                 "ZramPool: zram{} gets no writeback store: {} is on a rotational disk",
                 id,
@@ -1038,14 +1044,9 @@ impl ZramPool {
         if !self.writeback_usable || self.config.writeback_total == 0 {
             return;
         }
-        // Measured against the pool's own ceiling, not against MemTotal.
-        // Against MemTotal the shipped 25% meant half the RAM budget, and the
-        // reference host sat at 12.3% for the whole session: `bd_stat` read
-        // `0 0 0` on every device although each had a 3965 MB store attached at
-        // boot, while 62.8% of the stored pages had not been read in 24 hours.
-        // The pass is the only thing that lowers `phys` without a `swapoff`, so
-        // a gate that never opens is the difference between a pool that gives
-        // RAM back and one that does not.
+        // Measured against the pool's own ceiling: against MemTotal the gate
+        // never opened on large hosts. It waits for the pool to near that
+        // ceiling, since a page read back from the store costs a disk read.
         let budget = self.mem_limit_total();
         let used_percent = if budget > 0 {
             // Clamped, not truncated: with a failed `mem_limit` write a device
@@ -1501,7 +1502,10 @@ impl ZramPool {
 
         self.create_device(disksize)?;
         self.last_expansion = Some(Instant::now());
-        self.save_device_info()?;
+        // The device is up; the list only feeds the status command.
+        if let Err(e) = self.save_device_info() {
+            warn!("ZramPool: cannot record the devices: {}", e);
+        }
 
         Ok(())
     }
@@ -2089,6 +2093,7 @@ mod tests {
                 low_util_since: None,
                 last_writeback: None,
                 writeback_usable: true,
+                store_on_rotational: std::cell::OnceCell::new(),
             },
         )
     }
