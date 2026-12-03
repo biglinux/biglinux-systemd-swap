@@ -30,6 +30,7 @@ It is recommended to prefix all filenames in those subdirectories with a two-dig
 To disable a configuration file supplied by the vendor, the recommended way is to place a symlink to /dev/null in the configuration directory in /etc/, with the same filename as the vendor configuration file.
 .SH OPTIONS
 .PP
+Each line is key=value; spaces around the = are ignored.
 Sizes accept the suffixes K, M, G and T, or a percentage of RAM where noted.
 In auto mode the daemon injects the values marked "auto" in
 /usr/share/systemd-swap/swap-default.conf; any value set in a configuration

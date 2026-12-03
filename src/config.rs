@@ -161,7 +161,7 @@ impl Config {
                     .unwrap_or(value)
                     .trim();
                 let expanded = Self::expand_value(value, extra_vars);
-                config.insert(key.to_string(), expanded);
+                config.insert(key.trim().to_string(), expanded);
             }
         }
 
