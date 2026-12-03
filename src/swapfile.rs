@@ -170,6 +170,17 @@ fn parse_btrfs_usage(output: &str) -> Option<(u64, u64)> {
     Some((field("Device unallocated:")?, field("Free (estimated):")?))
 }
 
+/// First wait after a swap file failed past its allocation (mkswap, its unit,
+/// swapon), doubling with each failure in a row up to `DISK_FULL_RETRY`. Five
+/// seconds is the emergency cooldown a successful creation already imposes,
+/// so the headroom file is retried no later than it would be created again.
+const CREATION_RETRY_MIN: Duration = Duration::from_secs(5);
+
+/// The wait after one more failed creation, given the wait after the last one.
+fn next_creation_retry(last: Option<Duration>) -> Duration {
+    last.map_or(CREATION_RETRY_MIN, |wait| (wait * 2).min(DISK_FULL_RETRY))
+}
+
 /// Whether a failed creation (`disk_full`: when, and whether that file was
 /// urgent) still holds back a file of the given urgency. A failure at the
 /// urgent file's smaller reserve holds back every file; one at the full reserve
@@ -335,6 +346,10 @@ pub struct SwapFile {
     /// Expansion pauses for `DISK_FULL_RETRY` after it, or until one of our
     /// files is removed.
     disk_full: Option<(Instant, bool)>,
+    /// When a file last failed past its allocation, and the wait before the
+    /// next attempt. Without it each tick wrote, and on ext4 zero-filled,
+    /// another file for the same failure.
+    creation_retry: Option<(Instant, Duration)>,
 }
 
 impl SwapFile {
@@ -455,6 +470,7 @@ impl SwapFile {
             prev_free_swap: 100,
             is_zswap_active,
             disk_full: None,
+            creation_retry: None,
         })
     }
 
@@ -873,7 +889,7 @@ impl SwapFile {
                     && swap_free < floor
                     && unused_count < 2
                     && emergency_cooldown_ok
-                    && !expansion_paused(self.disk_full, true)
+                    && !self.expansion_held(true)
                 {
                     // One file sized to restore the headroom, not a 512 MB
                     // chunk every 5 s: the reference load moved 4 GB into swap
@@ -912,7 +928,7 @@ impl SwapFile {
                 if files_stressed
                     && unused_count < 2
                     && emergency_cooldown_ok
-                    && !expansion_paused(self.disk_full, false)
+                    && !self.expansion_held(false)
                 {
                     info!(
                         "swapFC: all {} file(s) >= 85% full, disk_free={}% - expanding (stress trigger)",
@@ -930,7 +946,7 @@ impl SwapFile {
                 if cooldown_ok
                     && disk_free_percent < swap_threshold
                     && unused_count < 2
-                    && !expansion_paused(self.disk_full, false)
+                    && !self.expansion_held(false)
                 {
                     info!(
                         "swapFC: disk swap pressure! disk_free={}% < {}% (thresh) - expanding (cooldown={}s)",
@@ -1127,23 +1143,50 @@ impl SwapFile {
 
         // mkswap
         let fs_label = format!("SWAP_btrfs_{}", index);
-        if let Err(e) = run_cmd_output(&["mkswap", "-L", &fs_label, &swapfile]) {
-            force_remove(&swapfile_path, false);
-            self.allocated -= 1;
+        let unit_name = run_cmd_output(&["mkswap", "-L", &fs_label, &swapfile])
+            .map_err(SwapFileError::from)
+            .and_then(|_| {
+                let tag = format!("swapfile_{}", index);
+                gen_swap_unit(Path::new(&swapfile), None, None, &tag).map_err(SwapFileError::from)
+            });
+        let unit_name = match unit_name {
+            Ok(unit_name) => unit_name,
+            Err(e) => {
+                force_remove(&swapfile_path, false);
+                self.allocated -= 1;
+                self.hold_creation_after_failure();
+                return Err(e);
+            }
+        };
+
+        // The file stays on failure: systemctl may have stopped waiting for a
+        // start that still activates it. The next daemon start sweeps it if not.
+        if let Err(e) = activate_swap(&swapfile, None, false, &unit_name) {
+            self.hold_creation_after_failure();
             return Err(e.into());
         }
 
-        let unit_name = gen_swap_unit(
-            Path::new(&swapfile),
-            None,
-            None,
-            &format!("swapfile_{}", index),
-        )?;
-
-        activate_swap(&swapfile, None, false, &unit_name)?;
-
+        self.creation_retry = None;
         notify_status("Monitoring memory status...");
         Ok(())
+    }
+
+    /// Whether expansion waits: after a refused or failed allocation, or a file
+    /// that failed past it.
+    fn expansion_held(&self, urgent: bool) -> bool {
+        expansion_paused(self.disk_full, urgent)
+            || self
+                .creation_retry
+                .is_some_and(|(at, wait)| at.elapsed() < wait)
+    }
+
+    fn hold_creation_after_failure(&mut self) {
+        let wait = next_creation_retry(self.creation_retry.map(|(_, wait)| wait));
+        warn!(
+            "swapFC: swap file creation failed; next attempt in {}s",
+            wait.as_secs()
+        );
+        self.creation_retry = Some((Instant::now(), wait));
     }
 
     /// Create `swapfile_path` and reserve `chunk_size` bytes for it. The caller
@@ -1255,6 +1298,42 @@ mod tests {
         assert_eq!(parse_min_free("%"), None);
         assert_eq!(parse_min_free("101%"), None);
         assert_eq!(parse_min_free(""), None);
+    }
+
+    #[test]
+    fn failed_creation_waits_double_up_to_a_minute() {
+        let mut last = None;
+        let waits: Vec<u64> = (0..6)
+            .map(|_| {
+                let wait = next_creation_retry(last);
+                last = Some(wait);
+                wait.as_secs()
+            })
+            .collect();
+        assert_eq!(waits, [5, 10, 20, 40, 60, 60]);
+    }
+
+    #[test]
+    fn failed_creation_holds_every_trigger() {
+        let mut swapfc = SwapFile {
+            config: SwapFileConfig::from_config(&cfg(&[])).unwrap(),
+            allocated: 1,
+            is_btrfs: false,
+            last_creation: None,
+            cooldown_secs: 15,
+            prev_free_swap: 100,
+            is_zswap_active: false,
+            disk_full: None,
+            creation_retry: None,
+        };
+        assert!(!swapfc.expansion_held(true));
+        swapfc.hold_creation_after_failure();
+        assert!(swapfc.expansion_held(true) && swapfc.expansion_held(false));
+        let Some(old) = Instant::now().checked_sub(CREATION_RETRY_MIN) else {
+            return; // Boot too recent to go back five seconds.
+        };
+        swapfc.creation_retry = Some((old, CREATION_RETRY_MIN));
+        assert!(!swapfc.expansion_held(true));
     }
 
     // ── btrfs unallocated ────────────────────────────────────────────────────
