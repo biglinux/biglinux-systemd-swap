@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -242,6 +241,8 @@ pub enum ZramError {
     ZramctlFailed(String),
     #[error("Pool max devices reached")]
     PoolMaxDevices,
+    #[error("calculated zram disksize is 0")]
+    ZeroDisksize,
 }
 
 pub type Result<T> = std::result::Result<T, ZramError>;
@@ -375,8 +376,7 @@ impl ZramPoolConfig {
     pub fn from_config(config: &Config) -> Self {
         Self {
             max_devices: config
-                .get_as::<u8>("zram_max_devices")
-                .unwrap_or(defaults::ZRAM_MAX_DEVICES)
+                .get_or::<u8>("zram_max_devices", defaults::ZRAM_MAX_DEVICES)
                 .clamp(1, 8),
             // A percentage of RAM, or a size converted to one. Anything else
             // falls back to the shipped 150%: a silent 50% here left pools in
@@ -390,45 +390,59 @@ impl ZramPoolConfig {
                         let ram = crate::meminfo::get_ram_size().ok()?.max(1);
                         Some((parse_size(raw).ok()? as u128 * 100 / ram as u128) as u32)
                     })
-                    .unwrap_or(150)
+                    .unwrap_or_else(|| {
+                        warn!("Config: zram_size={:?} is invalid; using 150%", raw);
+                        150
+                    })
             },
             algorithm: config
                 .get("zram_alg")
                 .unwrap_or(defaults::ZRAM_ALG)
                 .to_string(),
-            priority: config.get_as("zram_prio").unwrap_or(defaults::ZRAM_PRIO),
+            priority: config.get_or("zram_prio", defaults::ZRAM_PRIO),
             expand_threshold: config
-                .get_as::<u8>("zram_expand_threshold")
-                .unwrap_or(defaults::ZRAM_EXPAND_THRESHOLD)
+                .get_or::<u8>("zram_expand_threshold", defaults::ZRAM_EXPAND_THRESHOLD)
                 .clamp(50, 95),
             contract_threshold: config
-                .get_as::<u8>("zram_contract_threshold")
-                .unwrap_or(defaults::ZRAM_CONTRACT_THRESHOLD)
+                .get_or::<u8>("zram_contract_threshold", defaults::ZRAM_CONTRACT_THRESHOLD)
                 .clamp(5, 50),
             expand_cooldown: config
-                .get_as::<u64>("zram_expand_cooldown")
-                .unwrap_or(defaults::ZRAM_EXPAND_COOLDOWN)
+                .get_or::<u64>("zram_expand_cooldown", defaults::ZRAM_EXPAND_COOLDOWN)
                 .clamp(5, 120),
             contract_stability: config
-                .get_as::<u64>("zram_contract_stability")
-                .unwrap_or(defaults::ZRAM_CONTRACT_STABILITY)
+                .get_or::<u64>("zram_contract_stability", defaults::ZRAM_CONTRACT_STABILITY)
                 .clamp(30, 600),
             check_interval: config
-                .get_as::<u64>("zram_check_interval")
-                .unwrap_or(defaults::ZRAM_CHECK_INTERVAL)
+                .get_or::<u64>("zram_check_interval", defaults::ZRAM_CHECK_INTERVAL)
                 .clamp(3, 300),
-            mem_limit_bytes: parse_size(
-                config
+            // A typo must not read as 0: that is no RAM ceiling at all, the
+            // setup where writes fail and reclaim never reaches disk swap.
+            mem_limit_bytes: {
+                let raw = config
                     .get_opt("zram_mem_limit")
-                    .unwrap_or(defaults::ZRAM_MEM_LIMIT),
-            )
-            .unwrap_or(0),
-            writeback_total: parse_size(
-                config
+                    .unwrap_or(defaults::ZRAM_MEM_LIMIT);
+                parse_size(raw).unwrap_or_else(|e| {
+                    warn!(
+                        "ZramPool: zram_mem_limit={:?}: {}; using {}",
+                        raw,
+                        e,
+                        defaults::ZRAM_MEM_LIMIT
+                    );
+                    parse_size(defaults::ZRAM_MEM_LIMIT).unwrap_or(0)
+                })
+            },
+            writeback_total: {
+                let raw = config
                     .get_opt("zram_writeback_size")
-                    .unwrap_or(defaults::ZRAM_WRITEBACK_SIZE),
-            )
-            .unwrap_or(0),
+                    .unwrap_or(defaults::ZRAM_WRITEBACK_SIZE);
+                parse_size(raw).unwrap_or_else(|e| {
+                    warn!(
+                        "ZramPool: zram_writeback_size={:?}: {}; writeback disabled",
+                        raw, e
+                    );
+                    0
+                })
+            },
             // Follows swapfile_path so the backing files sit with the swap files
             // they belong beside: one directory that pre-systemd-swap has already
             // created and mounted, that carries NOCOW, and
@@ -459,16 +473,16 @@ impl ZramPoolConfig {
                 }
             },
             writeback_threshold: config
-                .get_as::<u8>("zram_writeback_threshold")
-                .unwrap_or(defaults::ZRAM_WRITEBACK_THRESHOLD)
+                .get_or::<u8>(
+                    "zram_writeback_threshold",
+                    defaults::ZRAM_WRITEBACK_THRESHOLD,
+                )
                 .clamp(5, 90),
             writeback_idle: config
-                .get_as::<u64>("zram_writeback_idle")
-                .unwrap_or(defaults::ZRAM_WRITEBACK_IDLE)
+                .get_or::<u64>("zram_writeback_idle", defaults::ZRAM_WRITEBACK_IDLE)
                 .clamp(60, 86400),
             writeback_interval: config
-                .get_as::<u64>("zram_writeback_interval")
-                .unwrap_or(defaults::ZRAM_WRITEBACK_INTERVAL)
+                .get_or::<u64>("zram_writeback_interval", defaults::ZRAM_WRITEBACK_INTERVAL)
                 .clamp(30, 3600),
         }
     }
@@ -486,6 +500,8 @@ pub struct ZramPool {
     /// Cleared for good once the kernel refuses an age-based `idle` mark, which
     /// is the only signal that it was built without CONFIG_ZRAM_TRACK_ENTRY_ACTIME.
     writeback_usable: bool,
+    /// Whether `writeback_path` sits on a rotational disk, asked once.
+    store_on_rotational: std::cell::OnceCell<bool>,
 }
 
 impl ZramPool {
@@ -516,6 +532,7 @@ impl ZramPool {
             low_util_since: None,
             last_writeback: None,
             writeback_usable: true,
+            store_on_rotational: std::cell::OnceCell::new(),
         })
     }
 
@@ -545,8 +562,7 @@ impl ZramPool {
 
         let total_disksize = self.initial_disksize();
         if total_disksize == 0 {
-            warn!("ZramPool: calculated disksize is 0, skipping");
-            return Ok(());
+            return Err(ZramError::ZeroDisksize);
         }
 
         // Try to adopt existing active zram swap devices first
@@ -579,7 +595,11 @@ impl ZramPool {
         // most needs the ceiling.
         self.share_mem_limit_across();
 
-        self.save_device_info()?;
+        // The devices are already swapping: failing here would send the caller
+        // to its zswap fallback with zram still live under it.
+        if let Err(e) = self.save_device_info() {
+            warn!("ZramPool: cannot record the devices: {}", e);
+        }
         crate::systemd::notify_status("ZramPool: initial devices ready");
         Ok(())
     }
@@ -588,6 +608,7 @@ impl ZramPool {
     /// Returns the number of devices adopted.
     fn adopt_existing_devices(&mut self) -> usize {
         let mut adopted: Vec<(i32, ZramDevice)> = Vec::new();
+        let swaps = crate::meminfo::active_swaps();
         // Scan /sys/block/zram* for active devices
         let Ok(entries) = std::fs::read_dir("/sys/block") else {
             return 0;
@@ -623,23 +644,18 @@ impl ZramPool {
             // Check if it's an active swap device via /proc/swaps.
             // Use exact field match — substring matching would confuse
             // /dev/zram1 with /dev/zram10.
-            let Ok(swaps) = std::fs::read_to_string("/proc/swaps") else {
-                continue;
-            };
             // A device a previous instance activated reads `/zram1`: the
             // kernel prints the path relative to the /dev mount of the
             // namespace that ran swapon, and that namespace ended with it.
             let relative_path = format!("/zram{}", id);
-            // Priority is the fifth field. It orders the pool: the RAM split
-            // and contraction both assume `devices` runs from the device the
-            // kernel writes first to the one it writes last.
-            let Some(priority) = swaps.lines().skip(1).find_map(|line| {
-                let fields: Vec<&str> = line.split_whitespace().collect();
-                let name = fields.first().copied();
-                (name == Some(dev_path.as_str()) || name == Some(relative_path.as_str()))
-                    .then(|| fields.get(4)?.parse::<i32>().ok())
-                    .flatten()
-            }) else {
+            // Priority orders the pool: the RAM split and contraction both
+            // assume `devices` runs from the device the kernel writes first
+            // to the one it writes last.
+            let Some(priority) = swaps
+                .iter()
+                .find(|s| s.name == Path::new(&dev_path) || s.name == Path::new(&relative_path))
+                .map(|s| s.priority)
+            else {
                 continue;
             };
 
@@ -711,7 +727,8 @@ impl ZramPool {
 
     /// `zram_size` in bytes: the most `disksize` the whole pool may reach.
     fn size_ceiling(&self) -> u64 {
-        self.ram_total * self.config.size_ceiling_percent as u64 / 100
+        let bytes = self.ram_total as u128 * self.config.size_ceiling_percent as u128 / 100;
+        u64::try_from(bytes).unwrap_or(u64::MAX)
     }
 
     /// Write `mem_limit_shares` to every device. Draining devices keep theirs
@@ -796,14 +813,8 @@ impl ZramPool {
                 let _ = makedirs(parent);
             }
             let made_subvolume = is_btrfs
-                && Command::new("btrfs")
-                    .args(["subvolume", "create"])
-                    .arg(path)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
+                && run_cmd_output(&["btrfs", "subvolume", "create", &path.to_string_lossy()])
+                    .is_ok();
 
             if !made_subvolume {
                 if is_btrfs {
@@ -823,12 +834,9 @@ impl ZramPool {
         // Inherited by files created afterwards, which is every backing file we
         // make, so it is worth setting even on a directory that already existed.
         if is_btrfs {
-            let _ = Command::new("chattr")
-                .args(["+C"])
-                .arg(path)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            if let Err(e) = run_cmd_output(&["chattr", "+C", &path.to_string_lossy()]) {
+                warn!("ZramPool: {}", e);
+            }
         }
         true
     }
@@ -878,6 +886,21 @@ impl ZramPool {
         }
         let size = self.writeback_size_per_device(disksize);
         if size == 0 {
+            return;
+        }
+        // A page read back from the store is one synchronous 4 KiB read, and the
+        // sparse store scatters them across the disk: on a hard disk a 400 MB
+        // program took 13 minutes to come back from it, against 1.6 s from zram.
+        // Pages that do not fit in zram go to swapfc's preallocated files instead.
+        let rotational = *self.store_on_rotational.get_or_init(|| {
+            crate::helpers::is_rotational(&self.config.writeback_path) == Some(true)
+        });
+        if rotational {
+            info!(
+                "ZramPool: zram{} gets no writeback store: {} is on a rotational disk",
+                id,
+                self.config.writeback_path.display()
+            );
             return;
         }
         if crate::is_dry_run() {
@@ -1021,14 +1044,9 @@ impl ZramPool {
         if !self.writeback_usable || self.config.writeback_total == 0 {
             return;
         }
-        // Measured against the pool's own ceiling, not against MemTotal.
-        // Against MemTotal the shipped 25% meant half the RAM budget, and the
-        // reference host sat at 12.3% for the whole session: `bd_stat` read
-        // `0 0 0` on every device although each had a 3965 MB store attached at
-        // boot, while 62.8% of the stored pages had not been read in 24 hours.
-        // The pass is the only thing that lowers `phys` without a `swapoff`, so
-        // a gate that never opens is the difference between a pool that gives
-        // RAM back and one that does not.
+        // Measured against the pool's own ceiling: against MemTotal the gate
+        // never opened on large hosts. It waits for the pool to near that
+        // ceiling, since a page read back from the store costs a disk read.
         let budget = self.mem_limit_total();
         let used_percent = if budget > 0 {
             // Clamped, not truncated: with a failed `mem_limit` write a device
@@ -1275,17 +1293,10 @@ impl ZramPool {
             ));
         }
 
-        // mkswap
-        let mkswap_status = Command::new("mkswap")
-            .arg(&dev_path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-
-        if !mkswap_status.success() {
+        if let Err(e) = run_cmd_output(&["mkswap", &dev_path]) {
             self.release_backing_store(&sysfs_path, new_id);
             let _ = std::fs::write(format!("{}/reset", sysfs_path), "1");
-            return Err(ZramError::ZramctlFailed("mkswap failed".to_string()));
+            return Err(e.into());
         }
 
         // One priority per device, in creation order. The kernel then fills the
@@ -1491,7 +1502,10 @@ impl ZramPool {
 
         self.create_device(disksize)?;
         self.last_expansion = Some(Instant::now());
-        self.save_device_info()?;
+        // The device is up; the list only feeds the status command.
+        if let Err(e) = self.save_device_info() {
+            warn!("ZramPool: cannot record the devices: {}", e);
+        }
 
         Ok(())
     }
@@ -1619,10 +1633,8 @@ impl ZramPool {
         if free_slots <= backable_bytes(budget, stats.total_phys_used).saturating_add(slack) {
             return false;
         }
-        crate::meminfo::get_mem_stats(&["MemAvailable"])
-            .ok()
-            .and_then(|m| m.get("MemAvailable").copied())
-            .is_some_and(|available| last.orig_data_size.saturating_mul(2) <= available)
+        crate::meminfo::MemInfo::read()
+            .is_ok_and(|m| last.orig_data_size.saturating_mul(2) <= m.mem_available)
     }
 
     /// Single non-blocking swapoff attempt for a device at the given index.
@@ -1666,8 +1678,11 @@ impl ZramPool {
         if Path::new(ZRAM_HOT_REMOVE).exists() {
             let _ = std::fs::write(ZRAM_HOT_REMOVE, dev_id.to_string());
         }
-        let unit_path = format!("/run/systemd/system/{}", unit_name);
-        let _ = std::fs::remove_file(unit_path);
+        crate::systemd::remove_swap_unit(
+            &Path::new(crate::config::RUN_SYSD)
+                .join("system")
+                .join(&unit_name),
+        );
         let _ = systemctl(SystemctlAction::DaemonReload, "");
 
         self.devices.remove(idx);
@@ -1931,8 +1946,12 @@ pub fn get_zram_stats() -> Option<ZramStats> {
         return None;
     }
 
-    let info = std::fs::read_to_string(&device_info).ok()?;
+    sum_device_stats(&std::fs::read_to_string(&device_info).ok()?)
+}
 
+/// Stats summed over the devices `save_device_info` listed, skipping one
+/// that is gone, or None when none is left.
+fn sum_device_stats(info: &str) -> Option<ZramStats> {
     // New multi-device format: sections separated by "---"
     let sections: Vec<&str> = info.split("---").collect();
     let mut total_orig: u64 = 0;
@@ -1950,11 +1969,12 @@ pub fn get_zram_stats() -> Option<ZramStats> {
         }
         let sysfs = lines[1].trim();
         let disksize_path = format!("{}/disksize", sysfs);
-        let disksize: u64 = std::fs::read_to_string(&disksize_path)
-            .ok()?
-            .trim()
-            .parse()
-            .ok()?;
+        let Some(disksize) = std::fs::read_to_string(&disksize_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        else {
+            continue;
+        };
 
         if let Some(stats) = get_device_stats(sysfs, disksize) {
             total_orig += stats.orig_data_size;
@@ -2073,8 +2093,23 @@ mod tests {
                 low_util_since: None,
                 last_writeback: None,
                 writeback_usable: true,
+                store_on_rotational: std::cell::OnceCell::new(),
             },
         )
+    }
+
+    #[test]
+    fn device_stats_skip_a_device_that_is_gone() {
+        let (dir, pool) = quota_pool(&[(3, 1, 8)], 16);
+        let live = &pool.devices[0].sysfs_path;
+        std::fs::write(format!("{live}/disksize"), (8 * 4096).to_string()).unwrap();
+        let gone = dir.path().join("removed");
+        let info = format!("/dev/zram9\n{}\n---\n/dev/zram0\n{live}", gone.display());
+        let stats = sum_device_stats(&info).unwrap();
+        let page = crate::meminfo::get_page_size();
+        assert_eq!(stats.orig_data_size, 3 * page);
+        assert_eq!(stats.disksize, 8 * 4096);
+        assert!(sum_device_stats(&format!("/dev/zram9\n{}", gone.display())).is_none());
     }
 
     fn limits_in_pages(pool: &ZramPool) -> Vec<u64> {
@@ -2487,6 +2522,19 @@ mod tests {
     }
 
     #[test]
+    fn pool_config_invalid_mem_limit_keeps_default() {
+        let ram = crate::meminfo::get_ram_size().unwrap();
+        for raw in ["8GB", "banana", "", "50 %"] {
+            let cfg = cfg_from(&[("zram_mem_limit", raw)]);
+            assert_eq!(
+                ZramPoolConfig::from_config(&cfg).mem_limit_bytes,
+                ram * 50 / 100,
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
     fn pool_config_mem_limit_zero_means_no_ceiling() {
         let cfg = cfg_from(&[("zram_mem_limit", "0")]);
         assert_eq!(ZramPoolConfig::from_config(&cfg).mem_limit_bytes, 0);
@@ -2651,6 +2699,16 @@ mod tests {
     fn expansion_never_exceeds_the_configured_ceiling() {
         assert_eq!(expansion_step(8 * GB, 0, 0, 6 * GB, 0), 6 * GB);
         assert_eq!(expansion_step(2 * GB, 0, 0, 0, 0), 0);
+    }
+
+    #[test]
+    fn size_ceiling_saturates_huge_zram_size() {
+        let (_dir, mut pool) = quota_pool(&[], 1);
+        pool.ram_total = 1 << 40;
+        pool.config.size_ceiling_percent = 150;
+        assert_eq!(pool.size_ceiling(), 3 << 39);
+        pool.config.size_ceiling_percent = u32::MAX;
+        assert_eq!(pool.size_ceiling(), u64::MAX);
     }
 
     #[test]

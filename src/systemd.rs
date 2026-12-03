@@ -8,7 +8,6 @@ use std::ffi::CString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 use thiserror::Error;
 
@@ -64,26 +63,12 @@ pub fn notify_status(status: &str) {
 
 /// Run a systemctl sub-command, optionally targeting a unit.
 pub fn systemctl(action: SystemctlAction, unit: &str) -> Result<()> {
-    let action_str = action.as_str();
-    let mut cmd = Command::new("systemctl");
-    cmd.stdout(Stdio::null()).stderr(Stdio::null());
-
     if matches!(action, SystemctlAction::DaemonReload) {
-        cmd.arg(action_str);
+        run_cmd_output(&["systemctl", action.as_str()])?;
     } else {
-        cmd.arg(action_str).arg(unit);
+        run_cmd_output(&["systemctl", action.as_str(), unit])?;
     }
-
-    let status = cmd.status()?;
-
-    if status.success() {
-        Ok(())
-    } else {
-        Err(SystemdError::CommandFailed(format!(
-            "systemctl {} {} failed with {}",
-            action_str, unit, status
-        )))
-    }
+    Ok(())
 }
 
 /// Put a swap device or file to use at once, then hand its unit to systemd.
@@ -123,11 +108,27 @@ pub fn activate_swap(
         argv.push("--discard");
     }
     argv.push(what);
-    if let Err(e) = run_cmd_output(&argv) {
-        warn!("swapon {} failed ({}); leaving it to systemd", what, e);
+    let swapped_on = match run_cmd_output(&argv) {
+        Ok(_) => true,
+        Err(e) => {
+            warn!("swapon {} failed ({}); leaving it to systemd", what, e);
+            false
+        }
+    };
+    let handed_over = systemctl(SystemctlAction::DaemonReload, "")
+        .and_then(|()| systemctl(SystemctlAction::Start, unit_name));
+    match handed_over {
+        // The swap is in use either way; an error here would make the caller
+        // drop a device or file the kernel is already writing to.
+        Err(e) if swapped_on => {
+            warn!(
+                "{} is in use, but systemd did not start {}: {}",
+                what, unit_name, e
+            );
+            Ok(())
+        }
+        result => result,
     }
-    systemctl(SystemctlAction::DaemonReload, "")?;
-    systemctl(SystemctlAction::Start, unit_name)
 }
 
 /// Device type for swap unit
@@ -165,11 +166,7 @@ pub fn gen_swap_unit(
     };
 
     // Get unit name using systemd-escape
-    let unit_name = Command::new("systemd-escape")
-        .args(["-p", "--suffix=swap", &what_str])
-        .stdout(Stdio::piped())
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())?;
+    let unit_name = run_cmd_output(&["systemd-escape", "-p", "--suffix=swap", &what_str])?;
 
     let unit_path = format!("{}/system/{}", RUN_SYSD, unit_name);
 
@@ -200,18 +197,46 @@ TimeoutSec=1h
     write_file(&unit_path, &content)?;
 
     // Create symlinks
-    let wants_dir = format!("{}/system/swap.target.wants", RUN_SYSD);
+    let wants_dir = format!("{}/system/{}", RUN_SYSD, WANTS_DIRS[0]);
     makedirs(&wants_dir)?;
     relative_symlink(&unit_path, format!("{}/{}", wants_dir, unit_name))?;
 
     if matches!(device_type, DeviceType::File) {
-        let local_fs_dir = format!("{}/system/local-fs.target.wants", RUN_SYSD);
+        let local_fs_dir = format!("{}/system/{}", RUN_SYSD, WANTS_DIRS[1]);
         makedirs(&local_fs_dir)?;
         relative_symlink(&unit_path, format!("{}/{}", local_fs_dir, unit_name))?;
     }
 
     info!("Generated swap unit: {}", unit_name);
     Ok(unit_name)
+}
+
+/// The `.wants` directories `gen_swap_unit` links a unit into.
+const WANTS_DIRS: [&str; 2] = ["swap.target.wants", "local-fs.target.wants"];
+
+/// Remove the unit file at `unit_path` and the `.wants` links `gen_swap_unit`
+/// made to it: a link left behind points at nothing. A same-named link to
+/// another file stays.
+pub fn remove_swap_unit(unit_path: &Path) {
+    remove_unit_files(&Path::new(RUN_SYSD).join("system"), unit_path);
+}
+
+fn remove_unit_files(system_dir: &Path, unit_path: &Path) {
+    let Some(unit_name) = unit_path.file_name() else {
+        return;
+    };
+    if let Ok(target) = fs::canonicalize(unit_path) {
+        for dir in WANTS_DIRS {
+            let link = system_dir.join(dir).join(unit_name);
+            if fs::canonicalize(&link).is_ok_and(|to| to == target) {
+                let _ = fs::remove_file(link);
+            }
+        }
+    }
+    match fs::remove_file(unit_path) {
+        Ok(()) => info!("Removed swap unit {}", unit_path.display()),
+        Err(e) => warn!("Cannot remove swap unit {}: {}", unit_path.display(), e),
+    }
 }
 
 /// Disable a swap device using the swapoff(2) syscall directly
@@ -236,6 +261,34 @@ pub fn swapoff(device: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_a_unit_takes_only_its_own_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = dir.path().join("dev-zram1.swap");
+        let generated = dir.path().join("generator");
+        fs::create_dir(&generated).unwrap();
+        let other = generated.join("dev-zram1.swap");
+        for file in [&unit, &other] {
+            fs::write(file, "[Swap]\n").unwrap();
+        }
+        let link = |wants: &str| dir.path().join(wants).join("dev-zram1.swap");
+        for wants in WANTS_DIRS {
+            fs::create_dir(dir.path().join(wants)).unwrap();
+            relative_symlink(&unit, link(wants)).unwrap();
+        }
+
+        // A same-named unit elsewhere goes alone: the links are not its own.
+        remove_unit_files(dir.path(), &other);
+        assert!(fs::symlink_metadata(&other).is_err());
+        assert!(unit.exists() && WANTS_DIRS.iter().all(|w| link(w).exists()));
+
+        remove_unit_files(dir.path(), &unit);
+        assert!(fs::symlink_metadata(&unit).is_err());
+        for wants in WANTS_DIRS {
+            assert!(fs::symlink_metadata(link(wants)).is_err());
+        }
+    }
 
     #[test]
     fn swapoff_rejects_nul_byte_in_path() {

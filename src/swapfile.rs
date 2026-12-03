@@ -3,7 +3,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -13,9 +12,7 @@ use crate::defaults;
 use crate::helpers::{
     force_remove, get_fstype, makedirs, parse_size as parse_size_shared, run_cmd_output,
 };
-use crate::meminfo::{
-    get_effective_swap_usage, get_free_ram_percent, get_free_swap_percent_effective,
-};
+use crate::meminfo::MemInfo;
 use crate::systemd::{activate_swap, gen_swap_unit, notify_ready, notify_status, swapoff};
 use crate::{debug, info, is_shutdown, warn};
 
@@ -29,6 +26,8 @@ pub enum SwapFileError {
     Systemd(#[from] crate::systemd::SystemdError),
     #[error("Invalid swapfile_path")]
     InvalidPath,
+    #[error("Invalid swapfile_chunk_size: {0}")]
+    InvalidChunkSize(String),
     #[error("Not enough space")]
     NoSpace,
 }
@@ -171,6 +170,17 @@ fn parse_btrfs_usage(output: &str) -> Option<(u64, u64)> {
     Some((field("Device unallocated:")?, field("Free (estimated):")?))
 }
 
+/// First wait after a swap file failed past its allocation (mkswap, its unit,
+/// swapon), doubling with each failure in a row up to `DISK_FULL_RETRY`. Five
+/// seconds is the emergency cooldown a successful creation already imposes,
+/// so the headroom file is retried no later than it would be created again.
+const CREATION_RETRY_MIN: Duration = Duration::from_secs(5);
+
+/// The wait after one more failed creation, given the wait after the last one.
+fn next_creation_retry(last: Option<Duration>) -> Duration {
+    last.map_or(CREATION_RETRY_MIN, |wait| (wait * 2).min(DISK_FULL_RETRY))
+}
+
 /// Whether a failed creation (`disk_full`: when, and whether that file was
 /// urgent) still holds back a file of the given urgency. A failure at the
 /// urgent file's smaller reserve holds back every file; one at the full reserve
@@ -246,29 +256,20 @@ impl SwapFileConfig {
             .unwrap_or(defaults::SWAPFILE_CHUNK_SIZE)
             .to_string();
         let chunk_size =
-            parse_size_shared(&chunk_size_str).map_err(|_| SwapFileError::InvalidPath)?;
+            parse_size_shared(&chunk_size_str).map_err(SwapFileError::InvalidChunkSize)?;
         let chunk_size = chunk_size.max(512 * 1024 * 1024);
 
-        let max_count: u32 = config
-            .get_as("swapfile_max_count")
-            .unwrap_or(defaults::SWAPFILE_MAX_COUNT);
-        let max_count = max_count.clamp(1, 28);
-
-        let min_count: u32 = config
-            .get_as("swapfile_min_count")
-            .unwrap_or(defaults::SWAPFILE_MIN_COUNT);
-        let frequency: u64 = config
-            .get_as::<u32>("swapfile_frequency")
-            .unwrap_or(defaults::SWAPFILE_FREQUENCY) as u64;
+        let max_count = config
+            .get_or("swapfile_max_count", defaults::SWAPFILE_MAX_COUNT)
+            .clamp(1, 28);
+        let min_count = config.get_or("swapfile_min_count", defaults::SWAPFILE_MIN_COUNT);
+        let frequency = config.get_or("swapfile_frequency", defaults::SWAPFILE_FREQUENCY) as u64;
         let frequency = frequency.clamp(1, 86400);
 
         // Clamp while still u32: `as u8` first wraps, so 300 became 44
         // instead of the documented ceiling.
         let percent = |key: &str, default: u8, min: u32, max: u32| -> u8 {
-            config
-                .get_as::<u32>(key)
-                .unwrap_or(default as u32)
-                .clamp(min, max) as u8
+            config.get_or::<u32>(key, default as u32).clamp(min, max) as u8
         };
         let shrink_threshold = percent(
             "swapfile_shrink_threshold",
@@ -345,6 +346,10 @@ pub struct SwapFile {
     /// Expansion pauses for `DISK_FULL_RETRY` after it, or until one of our
     /// files is removed.
     disk_full: Option<(Instant, bool)>,
+    /// When a file last failed past its allocation, and the wait before the
+    /// next attempt. Without it each tick wrote, and on ext4 zero-filled,
+    /// another file for the same failure.
+    creation_retry: Option<(Instant, Duration)>,
 }
 
 impl SwapFile {
@@ -405,16 +410,15 @@ impl SwapFile {
                     fs::remove_file(&swapfile_config.path)?;
                 }
                 // Try to create btrfs subvolume
-                let output = Command::new("btrfs")
-                    .args(["subvolume", "create"])
-                    .arg(&swapfile_config.path)
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .output()?;
+                let created = run_cmd_output(&[
+                    "btrfs",
+                    "subvolume",
+                    "create",
+                    &swapfile_config.path.to_string_lossy(),
+                ]);
 
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    warn!("swapFC: btrfs subvolume create failed: {}", stderr.trim());
+                if let Err(e) = created {
+                    warn!("swapFC: btrfs subvolume create failed: {}", e);
 
                     // Fallback: try creating as regular directory
                     info!("swapFC: falling back to regular directory");
@@ -435,10 +439,11 @@ impl SwapFile {
             // NOCOW on the directory, so every file created in it inherits it:
             // btrfs refuses swapon on a copy-on-write file, and block allocation
             // during swap writes can deadlock under memory pressure.
-            let _ = Command::new("chattr")
-                .args(["+C"])
-                .arg(&swapfile_config.path)
-                .status();
+            if let Err(e) =
+                run_cmd_output(&["chattr", "+C", &swapfile_config.path.to_string_lossy()])
+            {
+                warn!("swapFC: {}", e);
+            }
         } else {
             // For ext4/xfs: just create directory
             if !swapfile_config.path.exists() {
@@ -465,6 +470,7 @@ impl SwapFile {
             prev_free_swap: 100,
             is_zswap_active,
             disk_full: None,
+            creation_retry: None,
         })
     }
 
@@ -486,42 +492,27 @@ impl SwapFile {
     fn get_swapfiles_info(&self) -> Vec<SwapFileInfo> {
         let mut files = Vec::new();
 
-        let content = match std::fs::read_to_string("/proc/swaps") {
-            Ok(c) => c,
-            Err(_) => return files,
-        };
-
-        // Skip header: Filename Type Size Used Priority
-        for line in content.lines().skip(1) {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.len() < 5 {
-                continue;
-            }
-
+        for swap in crate::meminfo::active_swaps() {
             // The kernel prints the path as seen from the mount namespace
             // that ran swapon. Our swapon runs in this unit's namespace, where
             // the swap directory is a mount of its own, so a file a previous
             // instance activated reads `/1` once that instance has exited.
             // Without this the next instance saw none of its files, called
             // them stale and could neither delete nor recreate them.
-            let mut path = PathBuf::from(fields[0]);
+            let mut path = swap.name;
             if !path.starts_with(&self.config.path) {
-                let name = fields[0].trim_start_matches('/');
+                let name = path.to_str().unwrap_or_default().trim_start_matches('/');
                 if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
                     continue; // not ours: only our files are numbered
                 }
                 path = self.config.path.join(name);
             }
 
-            let size_kb: u64 = fields[2].parse().unwrap_or(0);
-            let used_kb: u64 = fields[3].parse().unwrap_or(0);
-            let priority: i32 = fields[4].parse().unwrap_or(0);
-
             files.push(SwapFileInfo {
                 path,
-                size_bytes: size_kb * 1024,
-                used_bytes: used_kb * 1024,
-                priority,
+                size_bytes: swap.size_bytes,
+                used_bytes: swap.used_bytes,
+                priority: swap.priority,
             });
         }
 
@@ -628,7 +619,7 @@ impl SwapFile {
             for unit_path in crate::helpers::find_swap_units() {
                 if let Ok(content) = crate::helpers::read_file(&unit_path) {
                     if content.lines().any(|line| line.trim() == tag_line) {
-                        force_remove(&unit_path, true);
+                        crate::systemd::remove_swap_unit(Path::new(&unit_path));
                         break;
                     }
                 }
@@ -650,14 +641,18 @@ impl SwapFile {
         path.file_name()?.to_string_lossy().parse().ok()
     }
 
+    /// Active files that are ours: numbered, in our directory.
+    fn own_file_count(&self, files: &[SwapFileInfo]) -> u32 {
+        files
+            .iter()
+            .filter(|f| self.find_file_index(&f.path).is_some())
+            .count() as u32
+    }
+
     /// Adopt swap files that already exist from a previous run.
     /// Called before create_initial_swap() so we never swapoff active files on restart.
     fn adopt_existing_swapfiles(&mut self) {
-        let count = self
-            .get_swapfiles_info()
-            .iter()
-            .filter(|f| self.find_file_index(&f.path).is_some())
-            .count() as u32;
+        let count = self.own_file_count(&self.get_swapfiles_info());
         if count > 0 {
             info!("swapFC: adopting {} existing file(s)", count);
             self.allocated = count;
@@ -704,7 +699,7 @@ impl SwapFile {
         // swaps anything off, so it can land under load: measured on the
         // notebook, file #2 went at 4% free RAM and the emergency path created
         // it again seconds later.
-        let free_ram = get_free_ram_percent().unwrap_or(100);
+        let free_ram = MemInfo::read().map_or(100, |m| m.free_ram_percent());
         if free_ram <= self.config.free_ram_perc {
             return;
         }
@@ -789,13 +784,16 @@ impl SwapFile {
 
             // Use zswap-aware swap calculation: pages in zswap RAM pool
             // are NOT consuming disk swap, so don't count them as "used"
-            let free_swap = get_free_swap_percent_effective().unwrap_or(100);
-            let free_ram = get_free_ram_percent().unwrap_or(100);
+            let usage = MemInfo::read().ok();
+            let free_swap = usage.map_or(100, |m| m.free_swap_percent_effective());
+            let free_ram = usage.map_or(100, |m| m.free_ram_percent());
 
             // Get individual file statistics from /proc/swaps
             let swap_files = self.get_swapfiles_info();
-
-            let usage = get_effective_swap_usage().ok();
+            // What is active, not what was asked for: a file whose activation
+            // failed must not count toward `max_count`, or no trigger could
+            // replace it.
+            self.allocated = self.own_file_count(&swap_files);
 
             // How full OUR files are, from their own /proc/swaps rows.
             //
@@ -835,7 +833,10 @@ impl SwapFile {
             );
             let far_from_triggers = free_ram > self.config.free_ram_perc.saturating_add(5)
                 && usage.as_ref().is_some_and(|u| {
-                    u.swap_free > 2 * headroom_floor(u.swap_total, self.config.chunk_size)
+                    // With no swap at all, only RAM can trigger a file: waiting
+                    // on SwapFree would keep a host with no files at 1 s.
+                    (u.swap_total == 0 && swap_files.is_empty())
+                        || u.swap_free > 2 * headroom_floor(u.swap_total, self.config.chunk_size)
                 })
                 && disk_free_percent >= self.config.free_swap_perc.saturating_add(10)
                 && (swap_files.is_empty() || swap_files.iter().any(|f| f.usage_percent() < 75));
@@ -897,7 +898,7 @@ impl SwapFile {
                     && swap_free < floor
                     && unused_count < 2
                     && emergency_cooldown_ok
-                    && !expansion_paused(self.disk_full, true)
+                    && !self.expansion_held(true)
                 {
                     // One file sized to restore the headroom, not a 512 MB
                     // chunk every 5 s: the reference load moved 4 GB into swap
@@ -936,7 +937,7 @@ impl SwapFile {
                 if files_stressed
                     && unused_count < 2
                     && emergency_cooldown_ok
-                    && !expansion_paused(self.disk_full, false)
+                    && !self.expansion_held(false)
                 {
                     info!(
                         "swapFC: all {} file(s) >= 85% full, disk_free={}% - expanding (stress trigger)",
@@ -954,7 +955,7 @@ impl SwapFile {
                 if cooldown_ok
                     && disk_free_percent < swap_threshold
                     && unused_count < 2
-                    && !expansion_paused(self.disk_full, false)
+                    && !self.expansion_held(false)
                 {
                     info!(
                         "swapFC: disk swap pressure! disk_free={}% < {}% (thresh) - expanding (cooldown={}s)",
@@ -1151,28 +1152,53 @@ impl SwapFile {
 
         // mkswap
         let fs_label = format!("SWAP_btrfs_{}", index);
-        let status = Command::new("mkswap")
-            .args(["-L", &fs_label])
-            .arg(&swapfile)
-            .stdout(Stdio::null())
-            .status()?;
-        if !status.success() {
-            force_remove(&swapfile_path, false);
-            self.allocated -= 1;
-            return Err(SwapFileError::Io(std::io::Error::other("mkswap failed")));
+        let unit_name = run_cmd_output(&["mkswap", "-L", &fs_label, &swapfile])
+            .map_err(SwapFileError::from)
+            .and_then(|_| {
+                let tag = format!("swapfile_{}", index);
+                gen_swap_unit(Path::new(&swapfile), None, None, &tag).map_err(SwapFileError::from)
+            });
+        let unit_name = match unit_name {
+            Ok(unit_name) => unit_name,
+            Err(e) => {
+                force_remove(&swapfile_path, false);
+                self.allocated -= 1;
+                self.hold_creation_after_failure();
+                return Err(e);
+            }
+        };
+
+        // The file stays on failure: systemctl may have stopped waiting for a
+        // start that still activates it. The next daemon start sweeps it if not.
+        if let Err(e) = activate_swap(&swapfile, None, false, &unit_name) {
+            self.hold_creation_after_failure();
+            return Err(e.into());
         }
 
-        let unit_name = gen_swap_unit(
-            Path::new(&swapfile),
-            None,
-            None,
-            &format!("swapfile_{}", index),
-        )?;
-
-        activate_swap(&swapfile, None, false, &unit_name)?;
-
+        self.creation_retry = None;
         notify_status("Monitoring memory status...");
         Ok(())
+    }
+
+    /// Whether expansion waits: after a refused or failed allocation, or a file
+    /// that failed past it. The urgent headroom file waits only the first step
+    /// of the backoff, the cooldown a success would impose: a formatter that
+    /// recovered must not leave it out for a minute.
+    fn expansion_held(&self, urgent: bool) -> bool {
+        expansion_paused(self.disk_full, urgent)
+            || self.creation_retry.is_some_and(|(at, wait)| {
+                let wait = if urgent { CREATION_RETRY_MIN } else { wait };
+                at.elapsed() < wait
+            })
+    }
+
+    fn hold_creation_after_failure(&mut self) {
+        let wait = next_creation_retry(self.creation_retry.map(|(_, wait)| wait));
+        warn!(
+            "swapFC: swap file creation failed; next attempt in {}s",
+            wait.as_secs()
+        );
+        self.creation_retry = Some((Instant::now(), wait));
     }
 
     /// Create `swapfile_path` and reserve `chunk_size` bytes for it. The caller
@@ -1191,10 +1217,9 @@ impl SwapFile {
 
         // NOCOW on btrfs — prevents deadlock under memory pressure.
         if self.is_btrfs {
-            let _ = Command::new("chattr")
-                .args(["+C"])
-                .arg(swapfile_path)
-                .status();
+            if let Err(e) = run_cmd_output(&["chattr", "+C", &swapfile_path.to_string_lossy()]) {
+                warn!("swapFC: {}", e);
+            }
         }
 
         // Btrfs supports preallocated NOCOW swapfiles. Avoid writing the
@@ -1234,14 +1259,7 @@ fn is_btrfs_subvolume(path: &Path) -> bool {
         return false;
     }
 
-    Command::new("btrfs")
-        .args(["subvolume", "show"])
-        .arg(path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    run_cmd_output(&["btrfs", "subvolume", "show", &path.to_string_lossy()]).is_ok()
 }
 
 #[cfg(test)]
@@ -1292,6 +1310,64 @@ mod tests {
         assert_eq!(parse_min_free("%"), None);
         assert_eq!(parse_min_free("101%"), None);
         assert_eq!(parse_min_free(""), None);
+    }
+
+    #[test]
+    fn failed_creation_waits_double_up_to_a_minute() {
+        let mut last = None;
+        let waits: Vec<u64> = (0..6)
+            .map(|_| {
+                let wait = next_creation_retry(last);
+                last = Some(wait);
+                wait.as_secs()
+            })
+            .collect();
+        assert_eq!(waits, [5, 10, 20, 40, 60, 60]);
+    }
+
+    fn swapfc() -> SwapFile {
+        SwapFile {
+            config: SwapFileConfig::from_config(&cfg(&[])).unwrap(),
+            allocated: 1,
+            is_btrfs: false,
+            last_creation: None,
+            cooldown_secs: 15,
+            prev_free_swap: 100,
+            is_zswap_active: false,
+            disk_full: None,
+            creation_retry: None,
+        }
+    }
+
+    #[test]
+    fn only_numbered_files_count_as_ours() {
+        let files: Vec<SwapFileInfo> =
+            ["/swapfile/1", "/swapfile/extra", "/swapfile/12", "/other/3"]
+                .iter()
+                .map(|p| SwapFileInfo {
+                    path: PathBuf::from(p),
+                    ..info(0, 0)
+                })
+                .collect();
+        assert_eq!(swapfc().own_file_count(&files), 2);
+    }
+
+    #[test]
+    fn failed_creation_holds_every_trigger() {
+        let mut swapfc = swapfc();
+        assert!(!swapfc.expansion_held(true));
+        swapfc.hold_creation_after_failure();
+        assert!(swapfc.expansion_held(true) && swapfc.expansion_held(false));
+        let Some(old) = Instant::now().checked_sub(CREATION_RETRY_MIN) else {
+            return; // Boot too recent to go back five seconds.
+        };
+        swapfc.creation_retry = Some((old, CREATION_RETRY_MIN));
+        assert!(!swapfc.expansion_held(true));
+        // After failures in a row, routine files wait out the longer backoff;
+        // the urgent one only the first step.
+        swapfc.creation_retry = Some((old, DISK_FULL_RETRY));
+        assert!(swapfc.expansion_held(false));
+        assert!(!swapfc.expansion_held(true));
     }
 
     // ── btrfs unallocated ────────────────────────────────────────────────────
@@ -1552,6 +1628,15 @@ Overall:
     fn from_config_clamps_frequency_1_86400() {
         let c = cfg(&[("swapfile_frequency", "0")]);
         assert_eq!(SwapFileConfig::from_config(&c).unwrap().frequency, 1);
+    }
+
+    #[test]
+    fn from_config_names_a_bad_chunk_size() {
+        let c = cfg(&[("swapfile_chunk_size", "512MB")]);
+        assert!(matches!(
+            SwapFileConfig::from_config(&c),
+            Err(SwapFileError::InvalidChunkSize(_))
+        ));
     }
 
     #[test]

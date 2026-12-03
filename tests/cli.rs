@@ -4,6 +4,7 @@
 //! and verifies end-user-observable behaviour: exit codes, help output,
 //! subcommand availability, and unprivileged-mode graceful failures.
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![expect(clippy::disallowed_methods, reason = "spawns the binary under test")]
 
 use std::process::Command;
 

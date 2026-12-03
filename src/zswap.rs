@@ -1,15 +1,14 @@
 // Zswap configuration for systemd-swap
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
 use crate::config::{Config, WORK_DIR};
 use crate::defaults;
-use crate::helpers::{makedirs, read_file, write_file};
+use crate::helpers::{read_file, write_file};
 use crate::{error, info, warn};
 
 const ZSWAP_MODULE: &str = "/sys/module/zswap";
@@ -23,14 +22,18 @@ pub enum ZswapError {
     Helper(#[from] crate::helpers::HelperError),
     #[error("Zswap not supported on this kernel")]
     NotSupported,
+    /// The originals could not be saved, so nothing was changed. Fatal to the
+    /// daemon: a restart retries rather than running without the settings.
+    #[error("cannot save the zswap backup: {0}")]
+    Backup(std::io::Error),
 }
 
 pub type Result<T> = std::result::Result<T, ZswapError>;
 
-/// Backup of original zswap parameters
-#[derive(Debug, Clone)]
-pub struct ZswapBackup {
-    pub parameters: HashMap<String, String>,
+/// The zswap parameters as this instance found them, one `path=value` file
+/// each, for the next instance to put back.
+fn backup_dir() -> PathBuf {
+    Path::new(WORK_DIR).join("zswap_backup")
 }
 
 /// Check if zswap is available (module loaded)
@@ -38,14 +41,14 @@ pub fn is_available() -> bool {
     Path::new(ZSWAP_MODULE).is_dir()
 }
 
+/// A boolean module parameter as the kernel prints it.
+fn param_is_set(value: &str) -> bool {
+    matches!(value.trim(), "Y" | "1")
+}
+
 /// Check if zswap is currently enabled
 pub fn is_enabled() -> bool {
-    let enabled_path = format!("{}/enabled", ZSWAP_PARAMS);
-    if let Ok(content) = read_file(&enabled_path) {
-        let value = content.trim();
-        return value == "Y" || value == "1";
-    }
-    false
+    read_file(format!("{}/enabled", ZSWAP_PARAMS)).is_ok_and(|v| param_is_set(&v))
 }
 
 /// Enable or disable zswap
@@ -60,26 +63,39 @@ fn set_enabled(enable: bool) -> Result<()> {
     Ok(())
 }
 
-/// Start and configure zswap
-pub fn start(config: &Config) -> Result<ZswapBackup> {
+/// Turn zswap off in front of zram. Both compress in RAM, so together they
+/// compress pages twice and zswap's LRU runs against zram's.
+pub fn disable_for_zram() {
+    if is_available() && is_enabled() {
+        info!("Disabling zswap (recommended when using zram)");
+        if let Err(e) = set_enabled(false) {
+            warn!("Failed to disable zswap: {}", e);
+        }
+    }
+}
+
+/// Start and configure zswap, after saving the parameters it changes.
+pub fn start(config: &Config) -> Result<()> {
     crate::systemd::notify_status("Setting up Zswap...");
 
     if !is_available() {
         return Err(ZswapError::NotSupported);
     }
 
+    // Saved before any change: without the backup the next instance could
+    // not put the originals back.
     info!("Zswap: backup current configuration: start");
-    makedirs(format!("{}/zswap", WORK_DIR))?;
-
-    // Backup current parameters
-    let mut backup = HashMap::new();
-    if let Ok(entries) = fs::read_dir(ZSWAP_PARAMS) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                if let Ok(content) = read_file(&path) {
-                    backup.insert(path.to_string_lossy().to_string(), content);
-                }
+    let backup = backup_dir();
+    fs::create_dir_all(&backup).map_err(ZswapError::Backup)?;
+    for entry in fs::read_dir(ZSWAP_PARAMS)?.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            if let Ok(content) = read_file(&path) {
+                fs::write(
+                    backup.join(entry.file_name()),
+                    format!("{}={}", path.display(), content),
+                )
+                .map_err(ZswapError::Backup)?;
             }
         }
     }
@@ -99,10 +115,8 @@ pub fn start(config: &Config) -> Result<ZswapBackup> {
         .unwrap_or(defaults::ZSWAP_ACCEPT_THRESHOLD);
 
     // Use config value if set, otherwise fall back to the well-tested default.
-    let max_pool_percent = config
-        .get_opt("zswap_max_pool_percent")
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(defaults::ZSWAP_MAX_POOL_PERCENT);
+    let max_pool_percent =
+        config.get_or("zswap_max_pool_percent", defaults::ZSWAP_MAX_POOL_PERCENT);
     let max_pool_str = max_pool_percent.to_string();
 
     info!(
@@ -150,8 +164,10 @@ pub fn start(config: &Config) -> Result<ZswapBackup> {
     }
 
     // Now enable zswap if requested
+    // Unset means on: zswap mode turns zswap on unless told otherwise. A set
+    // value reads as everywhere else, so manual mode's gate and this agree.
     let should_enable =
-        enabled == "1" || enabled.to_lowercase() == "y" || enabled.to_lowercase() == "yes";
+        config.get_opt("zswap_enabled").is_none() || config.get_bool("zswap_enabled");
     if should_enable {
         if let Err(e) = set_enabled(true) {
             error!("Failed to enable zswap: {}", e);
@@ -162,7 +178,26 @@ pub fn start(config: &Config) -> Result<ZswapBackup> {
 
     info!("Zswap: set new parameters: complete");
 
-    Ok(ZswapBackup { parameters: backup })
+    Ok(())
+}
+
+/// Put back the zswap parameters a previous instance saved, so this one backs
+/// up the originals rather than its predecessor's values.
+pub fn restore_backup() {
+    let Ok(entries) = fs::read_dir(backup_dir()) else {
+        return;
+    };
+    info!("Zswap: restore configuration: start");
+    for entry in entries.flatten() {
+        if let Ok(content) = fs::read_to_string(entry.path()) {
+            if let Some((path, value)) = content.split_once('=') {
+                if let Err(e) = fs::write(path, value) {
+                    warn!("Failed to restore {}: {}", path, e);
+                }
+            }
+        }
+    }
+    info!("Zswap: restore configuration: complete");
 }
 
 /// Get zswap status information
@@ -178,7 +213,7 @@ pub fn get_status() -> Option<ZswapStatus> {
 
     // Read parameters
     if let Ok(v) = read_file(params_dir.join("enabled")) {
-        status.enabled = v.trim() == "Y" || v.trim() == "1";
+        status.enabled = param_is_set(&v);
     }
     if let Ok(v) = read_file(params_dir.join("compressor")) {
         status.compressor = v.trim().to_string();
@@ -190,7 +225,7 @@ pub fn get_status() -> Option<ZswapStatus> {
         status.max_pool_percent = v.trim().parse().unwrap_or(20);
     }
     if let Ok(v) = read_file(params_dir.join("shrinker_enabled")) {
-        status.shrinker_enabled = v.trim() == "Y" || v.trim() == "1";
+        status.shrinker_enabled = param_is_set(&v);
     }
     if let Ok(v) = read_file(params_dir.join("accept_threshold_percent")) {
         status.accept_threshold_percent = v.trim().parse().unwrap_or(90);
@@ -274,15 +309,15 @@ impl ZswapStatus {
         original_bytes as f64 / self.pool_size as f64
     }
 
-    /// Log a summary of the current status
-    pub fn log_summary(&self) {
+    /// One line on the pool, or None while zswap is disabled.
+    pub fn summary(&self) -> Option<String> {
         if !self.enabled {
-            return;
+            return None;
         }
         let pool_mb = self.pool_size / (1024 * 1024);
         let page_size = crate::meminfo::get_page_size();
         let stored_mb = (self.stored_pages * page_size) / (1024 * 1024);
-        info!(
+        Some(format!(
             "Zswap: pool={}MB ({}% of RAM), stored={}MB, ratio={:.2}x, wb={}, rejects={}/{}/{}",
             pool_mb,
             self.ram_usage_percent() as u32,
@@ -292,16 +327,23 @@ impl ZswapStatus {
             self.reject_compress_fail,
             self.reject_compress_poor,
             self.reject_reclaim_fail,
-        );
-        if self.pool_limit_hit > 0 {
-            warn!("Zswap: pool limit hit {} time(s)", self.pool_limit_hit);
-        }
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsaved_backup_is_a_backup_error() {
+        // As root this would rewrite the host's zswap settings.
+        if !is_available() || nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let config = Config::from_pairs_for_tests([("zswap_enabled", "0")]);
+        assert!(matches!(start(&config), Err(ZswapError::Backup(_))));
+    }
 
     fn sample_status() -> ZswapStatus {
         ZswapStatus {

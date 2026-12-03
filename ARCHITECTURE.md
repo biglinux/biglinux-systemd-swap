@@ -18,7 +18,7 @@ Single binary + library crate (`Cargo.toml`). One member, no workspace.
 | Path                         | Responsibility                                                                                  |
 |------------------------------|-------------------------------------------------------------------------------------------------|
 | `src/lib.rs`                 | Public re-exports, `SHUTDOWN` / `DRY_RUN` atomic flags, `#![deny(unsafe_code)]`.                |
-| `src/main.rs`                | clap CLI (`start`/`status`/`autoconfig`), mode dispatcher, signal handler, monitors.            |
+| `src/main.rs`                | clap CLI (`start`/`status`/`autoconfig`/`config`), mode dispatcher, signal handler, monitors.   |
 | `src/config.rs`              | Parses `/etc/systemd/swap.conf` + conf.d fragments, shell-style `${VAR}` + arithmetic expansion.|
 | `src/defaults.rs`            | Compile-time defaults (paths, MGLRU TTL, conservative fallbacks).                               |
 | `src/autoconfig.rs`          | `SystemCapabilities::detect()` → `RecommendedConfig`; picks `SwapMode` (ZramSwapfc / ZramOnly). |
@@ -34,6 +34,7 @@ Single binary + library crate (`Cargo.toml`). One member, no workspace.
 | `man/*`                      | `swap.conf(5)` and `systemd-swap(8)` man pages.                                                 |
 | `tests/*.rs`, `tests/stress/` | Unit/integration/CLI/boundaries; manual stress scripts (see §7).                               |
 | `tests/fstab_idempotent.bats`| bats test of the pre-systemd-swap shell helper's fstab append idempotency.                      |
+| `tests/read_config.bats`     | bats test that the pre-systemd-swap shell helper takes its settings from `systemd-swap config`. |
 | `pkgbuild/PKGBUILD`          | Arch packaging (BigLinux fork).                                                                 |
 
 ## 3. State machine + message flow
@@ -68,8 +69,9 @@ apply_autoconfig (auto mode only) ──► configure_mglru()  // lru_gen/min_tt
    │
    ▼
 effective_mode dispatcher:
-   ┌─ ZramSwapfc ─► disable_zswap_for_zram
-   │                ZramPool::new → start_primary → thread::spawn(run_monitor)
+   ┌─ ZramSwapfc ─► ZramPool::new → start_primary → thread::spawn(run_monitor)
+   │                  └─ no zram: run as ZswapSwapfc below
+   │                disable_zswap_for_zram
    │                SwapFile::new → create_initial_swap → run() (blocking loop)
    ├─ ZswapSwapfc ► SwapFile::new(enable_zswap_mode) → create_initial_swap
    │                zswap::start → save_zswap_backup → start_zswap_monitor (thread)
@@ -102,7 +104,7 @@ loop that watches `/proc/meminfo` and `SHUTDOWN`.
 
 No async runtime. Concurrency is `std::thread`:
 
-- `main.rs::start_zswap_monitor` — background thread logging zswap stats every 30 s.
+- `main.rs::start_zswap_monitor` — background thread reading zswap stats every 30 s and logging them when they change.
 - `main.rs::spawn_zram_pool` — `ZramPool::run_monitor` on a background thread
   (zram+swapfile and manual modes; zram-only runs it on the main thread).
 - `helpers.rs` — `FS_TYPE_CACHE` (`OnceLock<Mutex<HashMap<…>>>`) guards the
@@ -120,7 +122,7 @@ GTK / tokio / glib are absent.
 
 ## 5. External processes spawned
 
-Every `Command::new(...)` site in `src/*.rs`. Argv is passed as **fixed
+Every command `helpers::run_cmd_output` runs from `src/*.rs`. Argv is passed as **fixed
 string literals + a single typed positional** (path or unit name produced by
 internal validators); there is no shell interpolation, so an explicit `--`
 terminator is not used. Untrusted input never reaches an argv slot directly:
@@ -131,11 +133,11 @@ sizes are `u64`, paths are `Path`, unit names are first run through
 |------------------|-------------------------------------|-----------------------------------------------------------------------|
 | `systemctl`      | `systemd.rs`                        | First arg is a hard-coded `SystemctlAction` enum variant.             |
 | `systemd-escape` | `systemd.rs`                        | Used to *produce* the safe unit name before further argv use.         |
-| `findmnt`        | `helpers.rs`                        | `-n -o FSTYPE --target <path>`; path is `Path::to_string_lossy`.      |
+| `findmnt`        | `helpers.rs`                        | `-n -o FSTYPE --target <path>`, or `-n -v -o SOURCE --target <path>` for the store's device; path is `Path::to_string_lossy`.      |
+| `lsblk`          | `helpers.rs`                        | `lsblk -n -d -o ROTA <device>`; device is the last line `findmnt` printed. |
 | `mkswap`         | `zram.rs`, `swapfile.rs`            | `mkswap [-L <label>] <path>`; path from the internal allocator.       |
 | `systemd-run`    | `systemd.rs`                        | `systemd-run --wait --quiet --collect -- swapon [--priority <i32>] [--discard] <path>`: swapon in the host mount namespace, before `daemon-reload`. |
-| `swapon`         | `main.rs`                           | `swapon --raw --noheadings --bytes` (read-only, `status`).             |
-| `du`             | `main.rs`                           | `du -b <swapfile-path>` (read-only).                                  |
+| `du`             | `main.rs`                           | `du -s --block-size=1 <swapfile-path>` (read-only, `status`).         |
 | `btrfs`          | `swapfile.rs`, `zram.rs`, `autoconfig.rs` | `btrfs subvolume create/show` on managed paths; `btrfs filesystem usage -b` (read-only) before a swap file is allocated. |
 | `chattr`         | `swapfile.rs`, `zram.rs`            | `chattr +C` on managed swap and writeback paths (NOCOW for btrfs).    |
 | `losetup`        | `zram.rs`                           | `losetup -f --show --direct-io=on <store>` / `-d /dev/loopN` for the zram writeback store. |
@@ -152,7 +154,7 @@ check `systemd_swap::is_dry_run()` as a second guard; the rest do not.
 
 - `#![deny(unsafe_code)]` in `lib.rs`; the one `unsafe` block is the
   `libc::swapoff` call in `systemd.rs`, under a local `#[allow]` (INVARIANTS H1).
-- Argv: every `Command::new` uses fixed string literals for flags; only
+- Argv: every spawned command uses fixed string literals for flags; only
   typed values (paths, parsed `u64` sizes, validated unit names) flow in.
   Shell interpolation is impossible.
 - Root check: `helpers::am_i_root()` (Linux UID 0) gates `start`.
@@ -191,6 +193,7 @@ check `systemd_swap::is_dry_run()` as a second guard; the rest do not.
 | CLI smoke                   | `tests/cli.rs`                      | Spawns `CARGO_BIN_EXE_systemd-swap`, asserts exit codes / help output / unprivileged start. |
 | Stress on real hardware     | `tests/stress/`                     | Manual, on a test machine only: load phases under a sampler, counts write errors and OOM kills. |
 | Shell helper                | `tests/fstab_idempotent.bats`       | bats run of `src/pre-systemd-swap`; asserts repeated invocation is idempotent.              |
+| Shell helper config         | `tests/read_config.bats`            | `read_config` of `src/pre-systemd-swap` through the built binary under bwrap: file order, drop-ins, masking, expansion. |
 | Property / fuzz             | —                                   | Not currently present.                                                                      |
 | AT-SPI                      | —                                   | N/A (no GUI).                                                                               |
 

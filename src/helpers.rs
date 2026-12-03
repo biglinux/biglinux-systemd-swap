@@ -9,7 +9,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
 use thiserror::Error;
@@ -94,20 +94,26 @@ pub fn relative_symlink<P: AsRef<Path>, Q: AsRef<Path>>(target: P, link_name: Q)
     Ok(())
 }
 
-/// Run a command and capture stdout
-pub fn run_cmd_output(cmd: &[&str]) -> Result<String> {
-    let output = Command::new(cmd[0])
-        .args(&cmd[1..])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()?;
+/// Run `argv` without a shell and return its trimmed stdout. A non-zero exit
+/// is an error carrying the command line and what it printed on stderr.
+pub fn run_cmd_output(argv: &[&str]) -> Result<String> {
+    let (program, args) = argv
+        .split_first()
+        .ok_or_else(|| HelperError::CommandFailed("empty command line".to_string()))?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the one place that spawns commands"
+    )]
+    let output = Command::new(program).args(args).output()?;
 
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     } else {
         Err(HelperError::CommandFailed(format!(
-            "{} exited with {}",
-            cmd[0], output.status
+            "`{}` exited with {}: {}",
+            argv.join(" "),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
         )))
     }
 }
@@ -158,21 +164,17 @@ pub fn get_fstype<P: AsRef<Path>>(path: P) -> Option<String> {
         }
     }
 
-    let output = Command::new("findmnt")
-        .args([
-            "-n",
-            "-o",
-            "FSTYPE",
-            "--target",
-            &check_path.to_string_lossy(),
-        ])
-        .stdout(Stdio::piped())
-        .output()
-        .ok()?;
-
-    let fstype = String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .to_lowercase();
+    // Exits non-zero for a path it cannot resolve: that falls back to `/`.
+    let fstype = run_cmd_output(&[
+        "findmnt",
+        "-n",
+        "-o",
+        "FSTYPE",
+        "--target",
+        &check_path.to_string_lossy(),
+    ])
+    .unwrap_or_default()
+    .to_lowercase();
     if fstype.is_empty() {
         // Fallback to root filesystem
         if check_path != Path::new("/") {
@@ -186,6 +188,25 @@ pub fn get_fstype<P: AsRef<Path>>(path: P) -> Option<String> {
             cache.insert(check_path, fstype.clone());
         }
         Some(fstype)
+    }
+}
+
+/// Whether the block device under `path` is rotational, from lsblk's ROTA of
+/// the mount source. `None` when either tool gives no answer.
+pub fn is_rotational(path: &Path) -> Option<bool> {
+    let path = path.to_string_lossy();
+    let sources =
+        run_cmd_output(&["findmnt", "-n", "-v", "-o", "SOURCE", "--target", &path]).ok()?;
+    // Stacked mounts (the unit's ReadWritePaths= bind, an automount) print one
+    // line each, bottom first; the last one is the device the path reaches.
+    let source = sources.lines().rev().find(|line| !line.is_empty())?;
+    match run_cmd_output(&["lsblk", "-n", "-d", "-o", "ROTA", source])
+        .ok()?
+        .as_str()
+    {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
     }
 }
 
@@ -211,7 +232,10 @@ pub fn parse_size(s: &str) -> std::result::Result<u64, String> {
             .map_err(|_| format!("Invalid percentage: {}", s))?;
         let ram =
             crate::meminfo::get_ram_size().map_err(|e| format!("Failed to get RAM size: {}", e))?;
-        return Ok(ram * percent / 100);
+        return ram
+            .checked_mul(percent)
+            .map(|bytes| bytes / 100)
+            .ok_or_else(|| format!("Size too large: {}", s));
     }
 
     // Handle size with suffix (e.g., "1G", "512M")
@@ -225,10 +249,12 @@ pub fn parse_size(s: &str) -> std::result::Result<u64, String> {
             _ => None,
         };
         if let Some(m) = multiplier {
-            return num_part
+            let n = num_part
                 .parse::<u64>()
-                .map(|n| n * m)
-                .map_err(|_| format!("Invalid size: {}", s));
+                .map_err(|_| format!("Invalid size: {}", s))?;
+            return n
+                .checked_mul(m)
+                .ok_or_else(|| format!("Size too large: {}", s));
         }
     }
 
@@ -329,6 +355,14 @@ mod tests {
     }
 
     #[test]
+    fn parse_size_overflow_errors() {
+        // 2^24 TiB is 2^64 bytes, one past u64::MAX.
+        assert_eq!(parse_size("16777215T").unwrap(), u64::MAX - (1 << 40) + 1);
+        assert!(parse_size("16777216T").is_err());
+        assert!(parse_size(&format!("{}%", u64::MAX / 2)).is_err());
+    }
+
+    #[test]
     fn parse_size_float_errors() {
         assert!(parse_size("1.5G").is_err());
     }
@@ -351,6 +385,24 @@ mod tests {
     #[test]
     fn parse_size_invalid_suffix_errors() {
         assert!(parse_size("10Q").is_err());
+    }
+
+    // ── run_cmd_output ───────────────────────────────────────────────────────
+
+    #[test]
+    fn run_cmd_output_reports_failures() {
+        assert_eq!(run_cmd_output(&["echo", " hi "]).unwrap(), "hi");
+        assert!(run_cmd_output(&[]).is_err());
+        let missing = "/nonexistent/systemd-swap-test";
+        let Err(HelperError::CommandFailed(message)) = run_cmd_output(&["ls", missing]) else {
+            panic!("ls of a missing path succeeded");
+        };
+        // The command line, then ls's own complaint, which names the path.
+        assert_eq!(message.matches(missing).count(), 2, "{message}");
+        assert!(matches!(
+            run_cmd_output(&["/nonexistent/binary"]),
+            Err(HelperError::Io(_))
+        ));
     }
 
     // ── relative_symlink ─────────────────────────────────────────────────────
