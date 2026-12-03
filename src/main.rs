@@ -6,14 +6,13 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 use clap::{Parser, Subcommand};
 
 use systemd_swap::autoconfig::{RecommendedConfig, SwapMode as AutoSwapMode, SystemCapabilities};
 use systemd_swap::config::{Config, WORK_DIR};
 use systemd_swap::defaults;
-use systemd_swap::helpers::{am_i_root, makedirs};
+use systemd_swap::helpers::{am_i_root, makedirs, run_cmd_output};
 use systemd_swap::meminfo::MemInfo;
 use systemd_swap::swapfile::SwapFile;
 use systemd_swap::systemd::notify_ready;
@@ -666,18 +665,9 @@ fn status() -> Result<(), Box<dyn std::error::Error>> {
             .ok()
             .and_then(|c| c.get("swapfile_path").ok().map(|s| s.to_string()))
             .unwrap_or_else(|| defaults::SWAPFILE_PATH.to_string());
-        Command::new("du")
-            .args(["-s", "--block-size=1", &swapfile_path])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
+        run_cmd_output(&["du", "-s", "--block-size=1", &swapfile_path])
             .ok()
-            .and_then(|out| {
-                String::from_utf8_lossy(&out.stdout)
-                    .split_whitespace()
-                    .next()
-                    .and_then(|s| s.parse::<u64>().ok())
-            })
+            .and_then(|out| out.split_whitespace().next()?.parse::<u64>().ok())
     } else {
         None
     };

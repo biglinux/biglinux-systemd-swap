@@ -121,7 +121,7 @@ GTK / tokio / glib are absent.
 
 ## 5. External processes spawned
 
-Every `Command::new(...)` site in `src/*.rs`. Argv is passed as **fixed
+Every command `helpers::run_cmd_output` runs from `src/*.rs`. Argv is passed as **fixed
 string literals + a single typed positional** (path or unit name produced by
 internal validators); there is no shell interpolation, so an explicit `--`
 terminator is not used. Untrusted input never reaches an argv slot directly:
@@ -135,8 +135,7 @@ sizes are `u64`, paths are `Path`, unit names are first run through
 | `findmnt`        | `helpers.rs`                        | `-n -o FSTYPE --target <path>`; path is `Path::to_string_lossy`.      |
 | `mkswap`         | `zram.rs`, `swapfile.rs`            | `mkswap [-L <label>] <path>`; path from the internal allocator.       |
 | `systemd-run`    | `systemd.rs`                        | `systemd-run --wait --quiet --collect -- swapon [--priority <i32>] [--discard] <path>`: swapon in the host mount namespace, before `daemon-reload`. |
-| `swapon`         | `main.rs`                           | `swapon --raw --noheadings --bytes` (read-only, `status`).             |
-| `du`             | `main.rs`                           | `du -b <swapfile-path>` (read-only).                                  |
+| `du`             | `main.rs`                           | `du -s --block-size=1 <swapfile-path>` (read-only, `status`).         |
 | `btrfs`          | `swapfile.rs`, `zram.rs`, `autoconfig.rs` | `btrfs subvolume create/show` on managed paths; `btrfs filesystem usage -b` (read-only) before a swap file is allocated. |
 | `chattr`         | `swapfile.rs`, `zram.rs`            | `chattr +C` on managed swap and writeback paths (NOCOW for btrfs).    |
 | `losetup`        | `zram.rs`                           | `losetup -f --show --direct-io=on <store>` / `-d /dev/loopN` for the zram writeback store. |
@@ -153,7 +152,7 @@ check `systemd_swap::is_dry_run()` as a second guard; the rest do not.
 
 - `#![deny(unsafe_code)]` in `lib.rs`; the one `unsafe` block is the
   `libc::swapoff` call in `systemd.rs`, under a local `#[allow]` (INVARIANTS H1).
-- Argv: every `Command::new` uses fixed string literals for flags; only
+- Argv: every spawned command uses fixed string literals for flags; only
   typed values (paths, parsed `u64` sizes, validated unit names) flow in.
   Shell interpolation is impossible.
 - Root check: `helpers::am_i_root()` (Linux UID 0) gates `start`.

@@ -9,7 +9,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
 use thiserror::Error;
@@ -94,20 +94,26 @@ pub fn relative_symlink<P: AsRef<Path>, Q: AsRef<Path>>(target: P, link_name: Q)
     Ok(())
 }
 
-/// Run a command and capture stdout
-pub fn run_cmd_output(cmd: &[&str]) -> Result<String> {
-    let output = Command::new(cmd[0])
-        .args(&cmd[1..])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()?;
+/// Run `argv` without a shell and return its trimmed stdout. A non-zero exit
+/// is an error carrying the command line and what it printed on stderr.
+pub fn run_cmd_output(argv: &[&str]) -> Result<String> {
+    let (program, args) = argv
+        .split_first()
+        .ok_or_else(|| HelperError::CommandFailed("empty command line".to_string()))?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the one place that spawns commands"
+    )]
+    let output = Command::new(program).args(args).output()?;
 
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     } else {
         Err(HelperError::CommandFailed(format!(
-            "{} exited with {}",
-            cmd[0], output.status
+            "`{}` exited with {}: {}",
+            argv.join(" "),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
         )))
     }
 }
@@ -158,21 +164,17 @@ pub fn get_fstype<P: AsRef<Path>>(path: P) -> Option<String> {
         }
     }
 
-    let output = Command::new("findmnt")
-        .args([
-            "-n",
-            "-o",
-            "FSTYPE",
-            "--target",
-            &check_path.to_string_lossy(),
-        ])
-        .stdout(Stdio::piped())
-        .output()
-        .ok()?;
-
-    let fstype = String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .to_lowercase();
+    // Exits non-zero for a path it cannot resolve: that falls back to `/`.
+    let fstype = run_cmd_output(&[
+        "findmnt",
+        "-n",
+        "-o",
+        "FSTYPE",
+        "--target",
+        &check_path.to_string_lossy(),
+    ])
+    .unwrap_or_default()
+    .to_lowercase();
     if fstype.is_empty() {
         // Fallback to root filesystem
         if check_path != Path::new("/") {
@@ -351,6 +353,24 @@ mod tests {
     #[test]
     fn parse_size_invalid_suffix_errors() {
         assert!(parse_size("10Q").is_err());
+    }
+
+    // ── run_cmd_output ───────────────────────────────────────────────────────
+
+    #[test]
+    fn run_cmd_output_reports_failures() {
+        assert_eq!(run_cmd_output(&["echo", " hi "]).unwrap(), "hi");
+        assert!(run_cmd_output(&[]).is_err());
+        let missing = "/nonexistent/systemd-swap-test";
+        let Err(HelperError::CommandFailed(message)) = run_cmd_output(&["ls", missing]) else {
+            panic!("ls of a missing path succeeded");
+        };
+        // The command line, then ls's own complaint, which names the path.
+        assert_eq!(message.matches(missing).count(), 2, "{message}");
+        assert!(matches!(
+            run_cmd_output(&["/nonexistent/binary"]),
+            Err(HelperError::Io(_))
+        ));
     }
 
     // ── relative_symlink ─────────────────────────────────────────────────────

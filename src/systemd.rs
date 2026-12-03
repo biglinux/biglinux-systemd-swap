@@ -8,7 +8,6 @@ use std::ffi::CString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 use thiserror::Error;
 
@@ -64,26 +63,12 @@ pub fn notify_status(status: &str) {
 
 /// Run a systemctl sub-command, optionally targeting a unit.
 pub fn systemctl(action: SystemctlAction, unit: &str) -> Result<()> {
-    let action_str = action.as_str();
-    let mut cmd = Command::new("systemctl");
-    cmd.stdout(Stdio::null()).stderr(Stdio::null());
-
     if matches!(action, SystemctlAction::DaemonReload) {
-        cmd.arg(action_str);
+        run_cmd_output(&["systemctl", action.as_str()])?;
     } else {
-        cmd.arg(action_str).arg(unit);
+        run_cmd_output(&["systemctl", action.as_str(), unit])?;
     }
-
-    let status = cmd.status()?;
-
-    if status.success() {
-        Ok(())
-    } else {
-        Err(SystemdError::CommandFailed(format!(
-            "systemctl {} {} failed with {}",
-            action_str, unit, status
-        )))
-    }
+    Ok(())
 }
 
 /// Put a swap device or file to use at once, then hand its unit to systemd.
@@ -165,11 +150,7 @@ pub fn gen_swap_unit(
     };
 
     // Get unit name using systemd-escape
-    let unit_name = Command::new("systemd-escape")
-        .args(["-p", "--suffix=swap", &what_str])
-        .stdout(Stdio::piped())
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())?;
+    let unit_name = run_cmd_output(&["systemd-escape", "-p", "--suffix=swap", &what_str])?;
 
     let unit_path = format!("{}/system/{}", RUN_SYSD, unit_name);
 

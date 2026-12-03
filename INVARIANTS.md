@@ -42,16 +42,15 @@ not look for one.
 
 ### H2.1 — `run_cmd_output` takes a vector argv; no `sh -c`
 
-- Rule: external binaries are spawned with `Command::new(<fixed binary>)`
-  and an argv of separate arguments; new call sites go through
-  `src/helpers.rs::run_cmd_output(&[&str])`. A handful of older sites
-  (`systemctl`, `systemd-escape`, `findmnt`, `mkswap`, `btrfs`, `chattr`,
-  `swapon`, `du`) build their own `Command` the same way — the full list is
-  ARCHITECTURE.md §5. `Command::new("sh"|"bash")` is forbidden in production
-  Rust (the `src/pre-systemd-swap` bash helper is shell by design).
+- Rule: every external binary is spawned by
+  `src/helpers.rs::run_cmd_output(&[&str])`, with a fixed binary and an argv
+  of separate arguments; the full list is ARCHITECTURE.md §5. No `sh -c`
+  (the `src/pre-systemd-swap` bash helper is shell by design).
 - Reason: paths and device names come from system detection; the rule
-  prevents injection in any future regression.
-- Validation: `! grep -RnE 'Command::new\("(sh|bash)"\)' src/`.
+  prevents injection in any future regression, and one spawner reports every
+  failure the same way, with the command line and its stderr.
+- Validation: `clippy.toml` bans `std::process::Command::new`, so Clippy
+  flags any spawn outside `run_cmd_output`.
 
 ### H2.2 — `systemd-escape` applied to every unit name derived from a path
 

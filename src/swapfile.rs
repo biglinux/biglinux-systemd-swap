@@ -3,7 +3,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -403,16 +402,15 @@ impl SwapFile {
                     fs::remove_file(&swapfile_config.path)?;
                 }
                 // Try to create btrfs subvolume
-                let output = Command::new("btrfs")
-                    .args(["subvolume", "create"])
-                    .arg(&swapfile_config.path)
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .output()?;
+                let created = run_cmd_output(&[
+                    "btrfs",
+                    "subvolume",
+                    "create",
+                    &swapfile_config.path.to_string_lossy(),
+                ]);
 
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    warn!("swapFC: btrfs subvolume create failed: {}", stderr.trim());
+                if let Err(e) = created {
+                    warn!("swapFC: btrfs subvolume create failed: {}", e);
 
                     // Fallback: try creating as regular directory
                     info!("swapFC: falling back to regular directory");
@@ -433,10 +431,11 @@ impl SwapFile {
             // NOCOW on the directory, so every file created in it inherits it:
             // btrfs refuses swapon on a copy-on-write file, and block allocation
             // during swap writes can deadlock under memory pressure.
-            let _ = Command::new("chattr")
-                .args(["+C"])
-                .arg(&swapfile_config.path)
-                .status();
+            if let Err(e) =
+                run_cmd_output(&["chattr", "+C", &swapfile_config.path.to_string_lossy()])
+            {
+                warn!("swapFC: {}", e);
+            }
         } else {
             // For ext4/xfs: just create directory
             if !swapfile_config.path.exists() {
@@ -1133,15 +1132,10 @@ impl SwapFile {
 
         // mkswap
         let fs_label = format!("SWAP_btrfs_{}", index);
-        let status = Command::new("mkswap")
-            .args(["-L", &fs_label])
-            .arg(&swapfile)
-            .stdout(Stdio::null())
-            .status()?;
-        if !status.success() {
+        if let Err(e) = run_cmd_output(&["mkswap", "-L", &fs_label, &swapfile]) {
             force_remove(&swapfile_path, false);
             self.allocated -= 1;
-            return Err(SwapFileError::Io(std::io::Error::other("mkswap failed")));
+            return Err(e.into());
         }
 
         let unit_name = gen_swap_unit(
@@ -1173,10 +1167,9 @@ impl SwapFile {
 
         // NOCOW on btrfs — prevents deadlock under memory pressure.
         if self.is_btrfs {
-            let _ = Command::new("chattr")
-                .args(["+C"])
-                .arg(swapfile_path)
-                .status();
+            if let Err(e) = run_cmd_output(&["chattr", "+C", &swapfile_path.to_string_lossy()]) {
+                warn!("swapFC: {}", e);
+            }
         }
 
         // Btrfs supports preallocated NOCOW swapfiles. Avoid writing the
@@ -1216,14 +1209,7 @@ fn is_btrfs_subvolume(path: &Path) -> bool {
         return false;
     }
 
-    Command::new("btrfs")
-        .args(["subvolume", "show"])
-        .arg(path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    run_cmd_output(&["btrfs", "subvolume", "show", &path.to_string_lossy()]).is_ok()
 }
 
 #[cfg(test)]

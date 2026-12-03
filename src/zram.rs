@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -793,14 +792,8 @@ impl ZramPool {
                 let _ = makedirs(parent);
             }
             let made_subvolume = is_btrfs
-                && Command::new("btrfs")
-                    .args(["subvolume", "create"])
-                    .arg(path)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
+                && run_cmd_output(&["btrfs", "subvolume", "create", &path.to_string_lossy()])
+                    .is_ok();
 
             if !made_subvolume {
                 if is_btrfs {
@@ -820,12 +813,9 @@ impl ZramPool {
         // Inherited by files created afterwards, which is every backing file we
         // make, so it is worth setting even on a directory that already existed.
         if is_btrfs {
-            let _ = Command::new("chattr")
-                .args(["+C"])
-                .arg(path)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            if let Err(e) = run_cmd_output(&["chattr", "+C", &path.to_string_lossy()]) {
+                warn!("ZramPool: {}", e);
+            }
         }
         true
     }
@@ -1272,17 +1262,10 @@ impl ZramPool {
             ));
         }
 
-        // mkswap
-        let mkswap_status = Command::new("mkswap")
-            .arg(&dev_path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-
-        if !mkswap_status.success() {
+        if let Err(e) = run_cmd_output(&["mkswap", &dev_path]) {
             self.release_backing_store(&sysfs_path, new_id);
             let _ = std::fs::write(format!("{}/reset", sysfs_path), "1");
-            return Err(ZramError::ZramctlFailed("mkswap failed".to_string()));
+            return Err(e.into());
         }
 
         // One priority per device, in creation order. The kernel then fills the
