@@ -603,7 +603,7 @@ fn status() -> Result<(), Box<dyn std::error::Error>> {
     // Individual file details (needed early for du calculation)
     let files: Vec<_> = systemd_swap::meminfo::active_swaps()
         .into_iter()
-        .filter(|swap| swap.name.contains("swapfile"))
+        .filter(|swap| swap.name.to_string_lossy().contains("swapfile"))
         .collect();
 
     // Actual disk usage (sparse/NOCOW files: real blocks, not apparent size)
@@ -663,7 +663,7 @@ fn status() -> Result<(), Box<dyn std::error::Error>> {
             for f in &files {
                 println!(
                     "  {:<24} {:>12} {:>12}",
-                    f.name,
+                    f.name.to_string_lossy(),
                     format_size(f.size_bytes),
                     format_size(f.used_bytes)
                 );

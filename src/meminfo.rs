@@ -1,7 +1,10 @@
 // Memory information parser for /proc/meminfo
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::ffi::OsString;
 use std::fs::File;
+use std::os::unix::ffi::OsStringExt;
+use std::path::PathBuf;
 
 use thiserror::Error;
 
@@ -127,7 +130,7 @@ impl MemInfo {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SwapArea {
     /// The path as seen from the mount namespace that ran swapon.
-    pub name: String,
+    pub name: PathBuf,
     pub size_bytes: u64,
     pub used_bytes: u64,
     pub priority: i32,
@@ -136,20 +139,26 @@ pub struct SwapArea {
 /// The active swap areas, in the kernel's order; empty when `/proc/swaps`
 /// cannot be read.
 pub fn active_swaps() -> Vec<SwapArea> {
-    std::fs::read_to_string("/proc/swaps").map_or_else(|_| Vec::new(), |text| parse_swaps(&text))
+    std::fs::read("/proc/swaps").map_or_else(|_| Vec::new(), |bytes| parse_swaps(&bytes))
 }
 
-fn parse_swaps(text: &str) -> Vec<SwapArea> {
+/// Bytes, not text: a path is any bytes but NUL, so one name that is not
+/// UTF-8 must not hide the other rows.
+fn parse_swaps(bytes: &[u8]) -> Vec<SwapArea> {
     // Filename Type Size Used Priority, sizes in KiB, after one header line.
-    text.lines()
+    bytes
+        .split(|&b| b == b'\n')
         .skip(1)
         .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let name = fields.next()?.to_string();
+            let mut fields = line
+                .split(u8::is_ascii_whitespace)
+                .filter(|field| !field.is_empty());
+            let name = PathBuf::from(OsString::from_vec(unescape_path(fields.next()?)));
             let _kind = fields.next()?;
-            let size_kib: u64 = fields.next()?.parse().ok()?;
-            let used_kib: u64 = fields.next()?.parse().ok()?;
-            let priority = fields.next()?.parse().ok()?;
+            let mut number = || std::str::from_utf8(fields.next()?).ok();
+            let size_kib: u64 = number()?.parse().ok()?;
+            let used_kib: u64 = number()?.parse().ok()?;
+            let priority = number()?.parse().ok()?;
             Some(SwapArea {
                 name,
                 size_bytes: size_kib.saturating_mul(1024),
@@ -158,6 +167,35 @@ fn parse_swaps(text: &str) -> Vec<SwapArea> {
             })
         })
         .collect()
+}
+
+/// Undo the kernel's escaping of a path in /proc (`seq_file_path`): space,
+/// tab, newline and backslash are written as a backslash and three octal
+/// digits.
+fn unescape_path(field: &[u8]) -> Vec<u8> {
+    let mut path = Vec::with_capacity(field.len());
+    let mut rest = field;
+    while let Some((&byte, tail)) = rest.split_first() {
+        let code = tail
+            .get(..3)
+            .filter(|d| {
+                byte == b'\\'
+                    && (b'0'..=b'3').contains(&d[0])
+                    && d[1..].iter().all(|d| (b'0'..=b'7').contains(d))
+            })
+            .map(|d| (d[0] - b'0') << 6 | (d[1] - b'0') << 3 | (d[2] - b'0'));
+        match code {
+            Some(code) => {
+                path.push(code);
+                rest = &tail[3..];
+            }
+            None => {
+                path.push(byte);
+                rest = tail;
+            }
+        }
+    }
+    path
 }
 
 /// Get total RAM in bytes
@@ -377,12 +415,13 @@ mod tests {
     }
 
     /// Oracle: proc(5) and a /proc/swaps captured on a host with a zram
-    /// device and a swap file.
+    /// device and a swap file; escapes as the kernel's seq_file_path writes
+    /// them.
     #[test]
     fn swaps_rows_parse_in_bytes() {
-        let text = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n\
+        let text: &[u8] = b"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n\
                     /dev/zram0                              partition\t7864316\t\t1024\t\t32767\n\
-                    /1                                      file\t\t524284\t\t0\t\t-2\n\
+                    /swap\\040dir/\xff1                         file\t\t524284\t\t0\t\t-2\n\
                     /broken file\n";
         let swaps = parse_swaps(text);
         assert_eq!(
@@ -395,14 +434,20 @@ mod tests {
                     priority: 32767,
                 },
                 SwapArea {
-                    name: "/1".into(),
+                    name: PathBuf::from(OsString::from_vec(b"/swap dir/\xff1".to_vec())),
                     size_bytes: 524_284 * 1024,
                     used_bytes: 0,
                     priority: -2,
                 },
             ]
         );
-        assert!(parse_swaps("Filename Type Size Used Priority\n").is_empty());
+        assert!(parse_swaps(b"Filename Type Size Used Priority\n").is_empty());
+    }
+
+    #[test]
+    fn path_escapes_decode_and_others_stay() {
+        assert_eq!(unescape_path(br"/a\040b\011c\012d\134e"), b"/a b\tc\nd\\e");
+        assert_eq!(unescape_path(br"/x\09\0\777"), br"/x\09\0\777");
     }
 
     /// Oracle: proc(5), values in kB scaled by hand.

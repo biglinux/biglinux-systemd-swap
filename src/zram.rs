@@ -646,7 +646,7 @@ impl ZramPool {
             // to the one it writes last.
             let Some(priority) = swaps
                 .iter()
-                .find(|s| s.name == dev_path || s.name == relative_path)
+                .find(|s| s.name == Path::new(&dev_path) || s.name == Path::new(&relative_path))
                 .map(|s| s.priority)
             else {
                 continue;

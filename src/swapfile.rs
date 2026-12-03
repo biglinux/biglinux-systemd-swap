@@ -499,9 +499,9 @@ impl SwapFile {
             // instance activated reads `/1` once that instance has exited.
             // Without this the next instance saw none of its files, called
             // them stale and could neither delete nor recreate them.
-            let mut path = PathBuf::from(&swap.name);
+            let mut path = swap.name;
             if !path.starts_with(&self.config.path) {
-                let name = swap.name.trim_start_matches('/');
+                let name = path.to_str().unwrap_or_default().trim_start_matches('/');
                 if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
                     continue; // not ours: only our files are numbered
                 }
