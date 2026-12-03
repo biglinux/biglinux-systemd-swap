@@ -641,14 +641,18 @@ impl SwapFile {
         path.file_name()?.to_string_lossy().parse().ok()
     }
 
+    /// Active files that are ours: numbered, in our directory.
+    fn own_file_count(&self, files: &[SwapFileInfo]) -> u32 {
+        files
+            .iter()
+            .filter(|f| self.find_file_index(&f.path).is_some())
+            .count() as u32
+    }
+
     /// Adopt swap files that already exist from a previous run.
     /// Called before create_initial_swap() so we never swapoff active files on restart.
     fn adopt_existing_swapfiles(&mut self) {
-        let count = self
-            .get_swapfiles_info()
-            .iter()
-            .filter(|f| self.find_file_index(&f.path).is_some())
-            .count() as u32;
+        let count = self.own_file_count(&self.get_swapfiles_info());
         if count > 0 {
             info!("swapFC: adopting {} existing file(s)", count);
             self.allocated = count;
@@ -789,7 +793,7 @@ impl SwapFile {
             // What is active, not what was asked for: a file whose activation
             // failed must not count toward `max_count`, or no trigger could
             // replace it.
-            self.allocated = swap_files.len() as u32;
+            self.allocated = self.own_file_count(&swap_files);
 
             // How full OUR files are, from their own /proc/swaps rows.
             //
@@ -1318,9 +1322,8 @@ mod tests {
         assert_eq!(waits, [5, 10, 20, 40, 60, 60]);
     }
 
-    #[test]
-    fn failed_creation_holds_every_trigger() {
-        let mut swapfc = SwapFile {
+    fn swapfc() -> SwapFile {
+        SwapFile {
             config: SwapFileConfig::from_config(&cfg(&[])).unwrap(),
             allocated: 1,
             is_btrfs: false,
@@ -1330,7 +1333,25 @@ mod tests {
             is_zswap_active: false,
             disk_full: None,
             creation_retry: None,
-        };
+        }
+    }
+
+    #[test]
+    fn only_numbered_files_count_as_ours() {
+        let files: Vec<SwapFileInfo> =
+            ["/swapfile/1", "/swapfile/extra", "/swapfile/12", "/other/3"]
+                .iter()
+                .map(|p| SwapFileInfo {
+                    path: PathBuf::from(p),
+                    ..info(0, 0)
+                })
+                .collect();
+        assert_eq!(swapfc().own_file_count(&files), 2);
+    }
+
+    #[test]
+    fn failed_creation_holds_every_trigger() {
+        let mut swapfc = swapfc();
         assert!(!swapfc.expansion_held(true));
         swapfc.hold_creation_after_failure();
         assert!(swapfc.expansion_held(true) && swapfc.expansion_held(false));
