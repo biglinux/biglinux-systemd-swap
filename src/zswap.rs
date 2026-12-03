@@ -1,9 +1,8 @@
 // Zswap configuration for systemd-swap
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
@@ -27,10 +26,10 @@ pub enum ZswapError {
 
 pub type Result<T> = std::result::Result<T, ZswapError>;
 
-/// Backup of original zswap parameters
-#[derive(Debug, Clone)]
-pub struct ZswapBackup {
-    pub parameters: HashMap<String, String>,
+/// The zswap parameters as this instance found them, one `path=value` file
+/// each, for the next instance to put back.
+fn backup_dir() -> PathBuf {
+    Path::new(WORK_DIR).join("zswap_backup")
 }
 
 /// Check if zswap is available (module loaded)
@@ -71,26 +70,27 @@ pub fn disable_for_zram() {
     }
 }
 
-/// Start and configure zswap
-pub fn start(config: &Config) -> Result<ZswapBackup> {
+/// Start and configure zswap, after saving the parameters it changes.
+pub fn start(config: &Config) -> Result<()> {
     crate::systemd::notify_status("Setting up Zswap...");
 
     if !is_available() {
         return Err(ZswapError::NotSupported);
     }
 
+    // Saved before any change: without the backup the next instance could
+    // not put the originals back.
     info!("Zswap: backup current configuration: start");
-    makedirs(format!("{}/zswap", WORK_DIR))?;
-
-    // Backup current parameters
-    let mut backup = HashMap::new();
-    if let Ok(entries) = fs::read_dir(ZSWAP_PARAMS) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                if let Ok(content) = read_file(&path) {
-                    backup.insert(path.to_string_lossy().to_string(), content);
-                }
+    let backup = backup_dir();
+    makedirs(&backup)?;
+    for entry in fs::read_dir(ZSWAP_PARAMS)?.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            if let Ok(content) = read_file(&path) {
+                fs::write(
+                    backup.join(entry.file_name()),
+                    format!("{}={}", path.display(), content),
+                )?;
             }
         }
     }
@@ -173,7 +173,26 @@ pub fn start(config: &Config) -> Result<ZswapBackup> {
 
     info!("Zswap: set new parameters: complete");
 
-    Ok(ZswapBackup { parameters: backup })
+    Ok(())
+}
+
+/// Put back the zswap parameters a previous instance saved, so this one backs
+/// up the originals rather than its predecessor's values.
+pub fn restore_backup() {
+    let Ok(entries) = fs::read_dir(backup_dir()) else {
+        return;
+    };
+    info!("Zswap: restore configuration: start");
+    for entry in entries.flatten() {
+        if let Ok(content) = fs::read_to_string(entry.path()) {
+            if let Some((path, value)) = content.split_once('=') {
+                if let Err(e) = fs::write(path, value) {
+                    warn!("Failed to restore {}: {}", path, e);
+                }
+            }
+        }
+    }
+    info!("Zswap: restore configuration: complete");
 }
 
 /// Get zswap status information

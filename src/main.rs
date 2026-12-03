@@ -16,7 +16,6 @@ use systemd_swap::helpers::{am_i_root, makedirs, run_cmd_output};
 use systemd_swap::meminfo::MemInfo;
 use systemd_swap::swapfile::SwapFile;
 use systemd_swap::systemd::notify_ready;
-use systemd_swap::zswap::ZswapBackup;
 use systemd_swap::{error, info, request_shutdown, warn};
 
 #[derive(Parser)]
@@ -399,14 +398,8 @@ fn run_zswap_swapfc(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
             swapfc.create_initial_swap()?;
 
             // Now configure zswap (after swap is available) - non-critical
-            match systemd_swap::zswap::start(config) {
-                Ok(backup) => {
-                    let zswap_backup = Some(backup);
-                    save_zswap_backup(&zswap_backup)?;
-                }
-                Err(e) => {
-                    warn!("Zswap setup failed, continuing with swapfile only: {}", e);
-                }
+            if let Err(e) = systemd_swap::zswap::start(config) {
+                warn!("Zswap setup failed, continuing with swapfile only: {}", e);
             }
 
             start_zswap_monitor();
@@ -475,12 +468,8 @@ fn run_manual(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
     );
 
     if config.get_bool("zswap_enabled") {
-        match systemd_swap::zswap::start(config) {
-            Ok(backup) => {
-                let zswap_backup = Some(backup);
-                save_zswap_backup(&zswap_backup)?;
-            }
-            Err(e) => error!("Zswap: {}", e),
+        if let Err(e) = systemd_swap::zswap::start(config) {
+            error!("Zswap: {}", e);
         }
     }
 
@@ -514,20 +503,6 @@ fn run_manual(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
     Ok(swapfc?)
 }
 
-/// Save zswap backup for later restoration
-fn save_zswap_backup(backup: &Option<ZswapBackup>) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(ref backup) = backup {
-        let backup_path = format!("{}/zswap_backup", WORK_DIR);
-        makedirs(&backup_path)?;
-        for (path, value) in &backup.parameters {
-            let filename = Path::new(path).file_name().unwrap_or_default();
-            let save_path = format!("{}/{}", backup_path, filename.to_string_lossy());
-            fs::write(&save_path, format!("{}={}", path, value))?;
-        }
-    }
-    Ok(())
-}
-
 /// Undo what a previous instance left in the work directory, before this one
 /// sets up.
 ///
@@ -540,24 +515,7 @@ fn save_zswap_backup(backup: &Option<ZswapBackup>) -> Result<(), Box<dyn std::er
 /// devices and swap files, and at shutdown systemd deactivates the `.swap`
 /// units itself.
 fn clear_previous_instance() {
-    // The previous instance's zswap settings go back to what it found, so this
-    // instance backs up the originals rather than its predecessor's values.
-    let backup_path = format!("{}/zswap_backup", WORK_DIR);
-    if Path::new(&backup_path).is_dir() {
-        info!("Zswap: restore configuration: start");
-        if let Ok(entries) = fs::read_dir(&backup_path) {
-            for entry in entries.flatten() {
-                if let Ok(content) = fs::read_to_string(entry.path()) {
-                    if let Some((path, value)) = content.split_once('=') {
-                        if let Err(e) = fs::write(path, value) {
-                            warn!("Failed to restore {}: {}", path, e);
-                        }
-                    }
-                }
-            }
-        }
-        info!("Zswap: restore configuration: complete");
-    }
+    systemd_swap::zswap::restore_backup();
 
     info!("Removing working directory...");
     let _ = fs::remove_dir_all(WORK_DIR);
