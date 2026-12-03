@@ -60,6 +60,17 @@ fn set_enabled(enable: bool) -> Result<()> {
     Ok(())
 }
 
+/// Turn zswap off in front of zram. Both compress in RAM, so together they
+/// compress pages twice and zswap's LRU runs against zram's.
+pub fn disable_for_zram() {
+    if is_available() && is_enabled() {
+        info!("Disabling zswap (recommended when using zram)");
+        if let Err(e) = set_enabled(false) {
+            warn!("Failed to disable zswap: {}", e);
+        }
+    }
+}
+
 /// Start and configure zswap
 pub fn start(config: &Config) -> Result<ZswapBackup> {
     crate::systemd::notify_status("Setting up Zswap...");

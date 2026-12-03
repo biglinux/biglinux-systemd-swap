@@ -153,26 +153,6 @@ fn start_zswap_monitor() {
     });
 }
 
-/// Disable zswap when using zram
-/// According to kernel documentation, zswap and zram should not be used together
-/// as both perform compression in RAM and can cause:
-/// - Double compression (waste of CPU)
-/// - LRU inversion issues
-/// - Unpredictable memory pressure behavior
-fn disable_zswap_for_zram() {
-    use systemd_swap::zswap;
-
-    if zswap::is_available() && zswap::is_enabled() {
-        info!("Disabling zswap (recommended when using zram)");
-        let zswap_enabled = "/sys/module/zswap/parameters/enabled";
-        if let Err(e) = std::fs::write(zswap_enabled, "0") {
-            warn!("Failed to disable zswap: {}", e);
-        } else {
-            info!("Zswap disabled successfully");
-        }
-    }
-}
-
 /// Configure MGLRU anti-thrashing protection
 /// Sets min_ttl_ms which protects the working set from premature eviction
 fn configure_mglru(config: &Config) {
@@ -349,7 +329,7 @@ fn run_zram_swapfc(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // Disable zswap when using zram (per kernel documentation)
-    disable_zswap_for_zram();
+    systemd_swap::zswap::disable_for_zram();
 
     // Create swapfc for overflow (lower priority) - non-critical
     info!("Setting up swapfc as secondary swap for overflow...");
@@ -442,7 +422,7 @@ fn run_zswap_swapfc(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
 
 /// ZramOnly: zram pool only, no swap files
 fn run_zram_only(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
-    disable_zswap_for_zram();
+    systemd_swap::zswap::disable_for_zram();
 
     match systemd_swap::zram::ZramPool::new(config) {
         Ok(mut pool) => {
@@ -507,7 +487,7 @@ fn run_manual(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
     let mut zram = None;
     if config.get_bool("zram_enabled") {
         if !config.get_bool("zswap_enabled") {
-            disable_zswap_for_zram();
+            systemd_swap::zswap::disable_for_zram();
         }
         // The same pool as every other zram mode: one legacy device sized
         // straight from zram_size had no RAM bound on its slots, the setup that
