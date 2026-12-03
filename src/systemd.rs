@@ -197,18 +197,37 @@ TimeoutSec=1h
     write_file(&unit_path, &content)?;
 
     // Create symlinks
-    let wants_dir = format!("{}/system/swap.target.wants", RUN_SYSD);
+    let wants_dir = format!("{}/system/{}", RUN_SYSD, WANTS_DIRS[0]);
     makedirs(&wants_dir)?;
     relative_symlink(&unit_path, format!("{}/{}", wants_dir, unit_name))?;
 
     if matches!(device_type, DeviceType::File) {
-        let local_fs_dir = format!("{}/system/local-fs.target.wants", RUN_SYSD);
+        let local_fs_dir = format!("{}/system/{}", RUN_SYSD, WANTS_DIRS[1]);
         makedirs(&local_fs_dir)?;
         relative_symlink(&unit_path, format!("{}/{}", local_fs_dir, unit_name))?;
     }
 
     info!("Generated swap unit: {}", unit_name);
     Ok(unit_name)
+}
+
+/// The `.wants` directories `gen_swap_unit` links a unit into.
+const WANTS_DIRS: [&str; 2] = ["swap.target.wants", "local-fs.target.wants"];
+
+/// Remove a unit `gen_swap_unit` wrote, with its `.wants` links: a link left
+/// behind points at nothing.
+pub fn remove_swap_unit(unit_name: &str) {
+    remove_unit_files(&Path::new(RUN_SYSD).join("system"), unit_name);
+}
+
+fn remove_unit_files(system_dir: &Path, unit_name: &str) {
+    for dir in WANTS_DIRS {
+        let _ = fs::remove_file(system_dir.join(dir).join(unit_name));
+    }
+    match fs::remove_file(system_dir.join(unit_name)) {
+        Ok(()) => info!("Removed swap unit {}", unit_name),
+        Err(e) => warn!("Cannot remove swap unit {}: {}", unit_name, e),
+    }
 }
 
 /// Disable a swap device using the swapoff(2) syscall directly
@@ -233,6 +252,27 @@ pub fn swapoff(device: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_a_unit_takes_its_wants_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = dir.path().join("dev-zram1.swap");
+        fs::write(&unit, "[Swap]\n").unwrap();
+        for wants in WANTS_DIRS {
+            fs::create_dir(dir.path().join(wants)).unwrap();
+            relative_symlink(&unit, dir.path().join(wants).join("dev-zram1.swap")).unwrap();
+        }
+        // Another unit's link stays.
+        relative_symlink(&unit, dir.path().join(WANTS_DIRS[0]).join("other.swap")).unwrap();
+
+        remove_unit_files(dir.path(), "dev-zram1.swap");
+
+        assert!(fs::symlink_metadata(&unit).is_err());
+        for wants in WANTS_DIRS {
+            assert!(fs::symlink_metadata(dir.path().join(wants).join("dev-zram1.swap")).is_err());
+        }
+        assert!(fs::symlink_metadata(dir.path().join(WANTS_DIRS[0]).join("other.swap")).is_ok());
+    }
 
     #[test]
     fn swapoff_rejects_nul_byte_in_path() {
