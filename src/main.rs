@@ -404,7 +404,12 @@ fn run_zswap_swapfc(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
         Ok(mut swapfc) => {
             swapfc.enable_zswap_mode();
             info!("Creating initial swap file for zswap backing...");
-            swapfc.create_initial_swap()?;
+            if let Err(e) = swapfc.create_initial_swap() {
+                warn!(
+                    "Initial swapfile creation failed: {} (will retry on demand)",
+                    e
+                );
+            }
 
             // Now configure zswap (after swap is available) - non-critical
             match systemd_swap::zswap::start(config) {
