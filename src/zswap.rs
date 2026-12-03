@@ -8,7 +8,7 @@ use thiserror::Error;
 
 use crate::config::{Config, WORK_DIR};
 use crate::defaults;
-use crate::helpers::{makedirs, read_file, write_file};
+use crate::helpers::{read_file, write_file};
 use crate::{error, info, warn};
 
 const ZSWAP_MODULE: &str = "/sys/module/zswap";
@@ -22,6 +22,10 @@ pub enum ZswapError {
     Helper(#[from] crate::helpers::HelperError),
     #[error("Zswap not supported on this kernel")]
     NotSupported,
+    /// The originals could not be saved, so nothing was changed. Fatal to the
+    /// daemon: a restart retries rather than running without the settings.
+    #[error("cannot save the zswap backup: {0}")]
+    Backup(std::io::Error),
 }
 
 pub type Result<T> = std::result::Result<T, ZswapError>;
@@ -82,7 +86,7 @@ pub fn start(config: &Config) -> Result<()> {
     // not put the originals back.
     info!("Zswap: backup current configuration: start");
     let backup = backup_dir();
-    makedirs(&backup)?;
+    fs::create_dir_all(&backup).map_err(ZswapError::Backup)?;
     for entry in fs::read_dir(ZSWAP_PARAMS)?.flatten() {
         let path = entry.path();
         if path.is_file() {
@@ -90,7 +94,8 @@ pub fn start(config: &Config) -> Result<()> {
                 fs::write(
                     backup.join(entry.file_name()),
                     format!("{}={}", path.display(), content),
-                )?;
+                )
+                .map_err(ZswapError::Backup)?;
             }
         }
     }
@@ -329,6 +334,16 @@ impl ZswapStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsaved_backup_is_a_backup_error() {
+        // As root this would rewrite the host's zswap settings.
+        if !is_available() || nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let config = Config::from_pairs_for_tests([("zswap_enabled", "0")]);
+        assert!(matches!(start(&config), Err(ZswapError::Backup(_))));
+    }
 
     fn sample_status() -> ZswapStatus {
         ZswapStatus {

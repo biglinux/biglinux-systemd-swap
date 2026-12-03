@@ -16,6 +16,7 @@ use systemd_swap::helpers::{am_i_root, makedirs, run_cmd_output};
 use systemd_swap::meminfo::MemInfo;
 use systemd_swap::swapfile::SwapFile;
 use systemd_swap::systemd::notify_ready;
+use systemd_swap::zswap::ZswapError;
 use systemd_swap::{error, info, request_shutdown, warn};
 
 #[derive(Parser)]
@@ -402,8 +403,10 @@ fn run_zswap_swapfc(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
             swapfc.create_initial_swap()?;
 
             // Now configure zswap (after swap is available) - non-critical
-            if let Err(e) = systemd_swap::zswap::start(config) {
-                warn!("Zswap setup failed, continuing with swapfile only: {}", e);
+            match systemd_swap::zswap::start(config) {
+                Ok(()) => {}
+                Err(e @ ZswapError::Backup(_)) => return Err(e.into()),
+                Err(e) => warn!("Zswap setup failed, continuing with swapfile only: {}", e),
             }
 
             start_zswap_monitor();
@@ -472,8 +475,10 @@ fn run_manual(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
     );
 
     if config.get_bool("zswap_enabled") {
-        if let Err(e) = systemd_swap::zswap::start(config) {
-            error!("Zswap: {}", e);
+        match systemd_swap::zswap::start(config) {
+            Ok(()) => {}
+            Err(e @ ZswapError::Backup(_)) => return Err(e.into()),
+            Err(e) => error!("Zswap: {}", e),
         }
     }
 
