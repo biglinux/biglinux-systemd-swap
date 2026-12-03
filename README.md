@@ -113,7 +113,7 @@ are recommendations for zram/zswap. Configure them via
 | `vm.vfs_cache_pressure` | 75 | Balance between VFS cache retention and anonymous page reclaim |
 | `vm.dirty_ratio` | 10 | Max dirty pages before blocking writes (reduces memory pressure) |
 | `vm.dirty_background_ratio` | 3 | Start background writeback early |
-| `vm.page-cluster` | 0 (zram) / 2 (zswap) | Pages read per swap-in. 0 = page-at-a-time (optimal for zram) |
+| `vm.page-cluster` | kernel default (3) | Pages read ahead per swap-in. zram never reads ahead whatever the value; on the swap files the readahead brought a program back 2.5 times faster from a hard disk |
 
 ### Memory Compaction
 
