@@ -418,18 +418,34 @@ impl ZramPoolConfig {
                 .get_as::<u64>("zram_check_interval")
                 .unwrap_or(defaults::ZRAM_CHECK_INTERVAL)
                 .clamp(3, 300),
-            mem_limit_bytes: parse_size(
-                config
+            // A typo must not read as 0: that is no RAM ceiling at all, the
+            // setup where writes fail and reclaim never reaches disk swap.
+            mem_limit_bytes: {
+                let raw = config
                     .get_opt("zram_mem_limit")
-                    .unwrap_or(defaults::ZRAM_MEM_LIMIT),
-            )
-            .unwrap_or(0),
-            writeback_total: parse_size(
-                config
+                    .unwrap_or(defaults::ZRAM_MEM_LIMIT);
+                parse_size(raw).unwrap_or_else(|e| {
+                    warn!(
+                        "ZramPool: zram_mem_limit={:?}: {}; using {}",
+                        raw,
+                        e,
+                        defaults::ZRAM_MEM_LIMIT
+                    );
+                    parse_size(defaults::ZRAM_MEM_LIMIT).unwrap_or(0)
+                })
+            },
+            writeback_total: {
+                let raw = config
                     .get_opt("zram_writeback_size")
-                    .unwrap_or(defaults::ZRAM_WRITEBACK_SIZE),
-            )
-            .unwrap_or(0),
+                    .unwrap_or(defaults::ZRAM_WRITEBACK_SIZE);
+                parse_size(raw).unwrap_or_else(|e| {
+                    warn!(
+                        "ZramPool: zram_writeback_size={:?}: {}; writeback disabled",
+                        raw, e
+                    );
+                    0
+                })
+            },
             // Follows swapfile_path so the backing files sit with the swap files
             // they belong beside: one directory that pre-systemd-swap has already
             // created and mounted, that carries NOCOW, and
@@ -2463,6 +2479,19 @@ mod tests {
             ZramPoolConfig::from_config(&cfg).mem_limit_bytes,
             512 * 1024 * 1024
         );
+    }
+
+    #[test]
+    fn pool_config_invalid_mem_limit_keeps_default() {
+        let ram = crate::meminfo::get_ram_size().unwrap();
+        for raw in ["8GB", "banana", "", "50 %"] {
+            let cfg = cfg_from(&[("zram_mem_limit", raw)]);
+            assert_eq!(
+                ZramPoolConfig::from_config(&cfg).mem_limit_bytes,
+                ram * 50 / 100,
+                "{raw:?}"
+            );
+        }
     }
 
     #[test]
