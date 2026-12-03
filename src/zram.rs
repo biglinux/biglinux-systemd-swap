@@ -1658,7 +1658,11 @@ impl ZramPool {
         if Path::new(ZRAM_HOT_REMOVE).exists() {
             let _ = std::fs::write(ZRAM_HOT_REMOVE, dev_id.to_string());
         }
-        crate::systemd::remove_swap_unit(&unit_name);
+        crate::systemd::remove_swap_unit(
+            &Path::new(crate::config::RUN_SYSD)
+                .join("system")
+                .join(&unit_name),
+        );
         let _ = systemctl(SystemctlAction::DaemonReload, "");
 
         self.devices.remove(idx);

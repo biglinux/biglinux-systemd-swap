@@ -619,9 +619,7 @@ impl SwapFile {
             for unit_path in crate::helpers::find_swap_units() {
                 if let Ok(content) = crate::helpers::read_file(&unit_path) {
                     if content.lines().any(|line| line.trim() == tag_line) {
-                        if let Some(unit_name) = Path::new(&unit_path).file_name() {
-                            crate::systemd::remove_swap_unit(&unit_name.to_string_lossy());
-                        }
+                        crate::systemd::remove_swap_unit(Path::new(&unit_path));
                         break;
                     }
                 }

@@ -214,19 +214,28 @@ TimeoutSec=1h
 /// The `.wants` directories `gen_swap_unit` links a unit into.
 const WANTS_DIRS: [&str; 2] = ["swap.target.wants", "local-fs.target.wants"];
 
-/// Remove a unit `gen_swap_unit` wrote, with its `.wants` links: a link left
-/// behind points at nothing.
-pub fn remove_swap_unit(unit_name: &str) {
-    remove_unit_files(&Path::new(RUN_SYSD).join("system"), unit_name);
+/// Remove the unit file at `unit_path` and the `.wants` links `gen_swap_unit`
+/// made to it: a link left behind points at nothing. A same-named link to
+/// another file stays.
+pub fn remove_swap_unit(unit_path: &Path) {
+    remove_unit_files(&Path::new(RUN_SYSD).join("system"), unit_path);
 }
 
-fn remove_unit_files(system_dir: &Path, unit_name: &str) {
-    for dir in WANTS_DIRS {
-        let _ = fs::remove_file(system_dir.join(dir).join(unit_name));
+fn remove_unit_files(system_dir: &Path, unit_path: &Path) {
+    let Some(unit_name) = unit_path.file_name() else {
+        return;
+    };
+    if let Ok(target) = fs::canonicalize(unit_path) {
+        for dir in WANTS_DIRS {
+            let link = system_dir.join(dir).join(unit_name);
+            if fs::canonicalize(&link).is_ok_and(|to| to == target) {
+                let _ = fs::remove_file(link);
+            }
+        }
     }
-    match fs::remove_file(system_dir.join(unit_name)) {
-        Ok(()) => info!("Removed swap unit {}", unit_name),
-        Err(e) => warn!("Cannot remove swap unit {}: {}", unit_name, e),
+    match fs::remove_file(unit_path) {
+        Ok(()) => info!("Removed swap unit {}", unit_path.display()),
+        Err(e) => warn!("Cannot remove swap unit {}: {}", unit_path.display(), e),
     }
 }
 
@@ -254,24 +263,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn removing_a_unit_takes_its_wants_links() {
+    fn removing_a_unit_takes_only_its_own_links() {
         let dir = tempfile::tempdir().unwrap();
         let unit = dir.path().join("dev-zram1.swap");
-        fs::write(&unit, "[Swap]\n").unwrap();
+        let generated = dir.path().join("generator");
+        fs::create_dir(&generated).unwrap();
+        let other = generated.join("dev-zram1.swap");
+        for file in [&unit, &other] {
+            fs::write(file, "[Swap]\n").unwrap();
+        }
+        let link = |wants: &str| dir.path().join(wants).join("dev-zram1.swap");
         for wants in WANTS_DIRS {
             fs::create_dir(dir.path().join(wants)).unwrap();
-            relative_symlink(&unit, dir.path().join(wants).join("dev-zram1.swap")).unwrap();
+            relative_symlink(&unit, link(wants)).unwrap();
         }
-        // Another unit's link stays.
-        relative_symlink(&unit, dir.path().join(WANTS_DIRS[0]).join("other.swap")).unwrap();
 
-        remove_unit_files(dir.path(), "dev-zram1.swap");
+        // A same-named unit elsewhere goes alone: the links are not its own.
+        remove_unit_files(dir.path(), &other);
+        assert!(fs::symlink_metadata(&other).is_err());
+        assert!(unit.exists() && WANTS_DIRS.iter().all(|w| link(w).exists()));
 
+        remove_unit_files(dir.path(), &unit);
         assert!(fs::symlink_metadata(&unit).is_err());
         for wants in WANTS_DIRS {
-            assert!(fs::symlink_metadata(dir.path().join(wants).join("dev-zram1.swap")).is_err());
+            assert!(fs::symlink_metadata(link(wants)).is_err());
         }
-        assert!(fs::symlink_metadata(dir.path().join(WANTS_DIRS[0]).join("other.swap")).is_ok());
     }
 
     #[test]
