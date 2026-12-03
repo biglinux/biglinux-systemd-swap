@@ -248,26 +248,17 @@ impl SwapFileConfig {
             parse_size_shared(&chunk_size_str).map_err(SwapFileError::InvalidChunkSize)?;
         let chunk_size = chunk_size.max(512 * 1024 * 1024);
 
-        let max_count: u32 = config
-            .get_as("swapfile_max_count")
-            .unwrap_or(defaults::SWAPFILE_MAX_COUNT);
-        let max_count = max_count.clamp(1, 28);
-
-        let min_count: u32 = config
-            .get_as("swapfile_min_count")
-            .unwrap_or(defaults::SWAPFILE_MIN_COUNT);
-        let frequency: u64 = config
-            .get_as::<u32>("swapfile_frequency")
-            .unwrap_or(defaults::SWAPFILE_FREQUENCY) as u64;
+        let max_count = config
+            .get_or("swapfile_max_count", defaults::SWAPFILE_MAX_COUNT)
+            .clamp(1, 28);
+        let min_count = config.get_or("swapfile_min_count", defaults::SWAPFILE_MIN_COUNT);
+        let frequency = config.get_or("swapfile_frequency", defaults::SWAPFILE_FREQUENCY) as u64;
         let frequency = frequency.clamp(1, 86400);
 
         // Clamp while still u32: `as u8` first wraps, so 300 became 44
         // instead of the documented ceiling.
         let percent = |key: &str, default: u8, min: u32, max: u32| -> u8 {
-            config
-                .get_as::<u32>(key)
-                .unwrap_or(default as u32)
-                .clamp(min, max) as u8
+            config.get_or::<u32>(key, default as u32).clamp(min, max) as u8
         };
         let shrink_threshold = percent(
             "swapfile_shrink_threshold",

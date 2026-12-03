@@ -376,8 +376,7 @@ impl ZramPoolConfig {
     pub fn from_config(config: &Config) -> Self {
         Self {
             max_devices: config
-                .get_as::<u8>("zram_max_devices")
-                .unwrap_or(defaults::ZRAM_MAX_DEVICES)
+                .get_or::<u8>("zram_max_devices", defaults::ZRAM_MAX_DEVICES)
                 .clamp(1, 8),
             // A percentage of RAM, or a size converted to one. Anything else
             // falls back to the shipped 150%: a silent 50% here left pools in
@@ -391,32 +390,30 @@ impl ZramPoolConfig {
                         let ram = crate::meminfo::get_ram_size().ok()?.max(1);
                         Some((parse_size(raw).ok()? as u128 * 100 / ram as u128) as u32)
                     })
-                    .unwrap_or(150)
+                    .unwrap_or_else(|| {
+                        warn!("Config: zram_size={:?} is invalid; using 150%", raw);
+                        150
+                    })
             },
             algorithm: config
                 .get("zram_alg")
                 .unwrap_or(defaults::ZRAM_ALG)
                 .to_string(),
-            priority: config.get_as("zram_prio").unwrap_or(defaults::ZRAM_PRIO),
+            priority: config.get_or("zram_prio", defaults::ZRAM_PRIO),
             expand_threshold: config
-                .get_as::<u8>("zram_expand_threshold")
-                .unwrap_or(defaults::ZRAM_EXPAND_THRESHOLD)
+                .get_or::<u8>("zram_expand_threshold", defaults::ZRAM_EXPAND_THRESHOLD)
                 .clamp(50, 95),
             contract_threshold: config
-                .get_as::<u8>("zram_contract_threshold")
-                .unwrap_or(defaults::ZRAM_CONTRACT_THRESHOLD)
+                .get_or::<u8>("zram_contract_threshold", defaults::ZRAM_CONTRACT_THRESHOLD)
                 .clamp(5, 50),
             expand_cooldown: config
-                .get_as::<u64>("zram_expand_cooldown")
-                .unwrap_or(defaults::ZRAM_EXPAND_COOLDOWN)
+                .get_or::<u64>("zram_expand_cooldown", defaults::ZRAM_EXPAND_COOLDOWN)
                 .clamp(5, 120),
             contract_stability: config
-                .get_as::<u64>("zram_contract_stability")
-                .unwrap_or(defaults::ZRAM_CONTRACT_STABILITY)
+                .get_or::<u64>("zram_contract_stability", defaults::ZRAM_CONTRACT_STABILITY)
                 .clamp(30, 600),
             check_interval: config
-                .get_as::<u64>("zram_check_interval")
-                .unwrap_or(defaults::ZRAM_CHECK_INTERVAL)
+                .get_or::<u64>("zram_check_interval", defaults::ZRAM_CHECK_INTERVAL)
                 .clamp(3, 300),
             // A typo must not read as 0: that is no RAM ceiling at all, the
             // setup where writes fail and reclaim never reaches disk swap.
@@ -476,16 +473,16 @@ impl ZramPoolConfig {
                 }
             },
             writeback_threshold: config
-                .get_as::<u8>("zram_writeback_threshold")
-                .unwrap_or(defaults::ZRAM_WRITEBACK_THRESHOLD)
+                .get_or::<u8>(
+                    "zram_writeback_threshold",
+                    defaults::ZRAM_WRITEBACK_THRESHOLD,
+                )
                 .clamp(5, 90),
             writeback_idle: config
-                .get_as::<u64>("zram_writeback_idle")
-                .unwrap_or(defaults::ZRAM_WRITEBACK_IDLE)
+                .get_or::<u64>("zram_writeback_idle", defaults::ZRAM_WRITEBACK_IDLE)
                 .clamp(60, 86400),
             writeback_interval: config
-                .get_as::<u64>("zram_writeback_interval")
-                .unwrap_or(defaults::ZRAM_WRITEBACK_INTERVAL)
+                .get_or::<u64>("zram_writeback_interval", defaults::ZRAM_WRITEBACK_INTERVAL)
                 .clamp(30, 3600),
         }
     }

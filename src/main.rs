@@ -170,10 +170,7 @@ fn configure_mglru(config: &Config) {
     }
 
     // Auto mode has injected the recommended value by now.
-    let min_ttl_ms: u32 = config
-        .get_opt("mglru_min_ttl_ms")
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(defaults::MGLRU_MIN_TTL_MS);
+    let min_ttl_ms = config.get_or("mglru_min_ttl_ms", defaults::MGLRU_MIN_TTL_MS);
 
     if min_ttl_ms == 0 {
         return;

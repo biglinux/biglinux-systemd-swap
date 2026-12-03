@@ -110,10 +110,8 @@ pub fn start(config: &Config) -> Result<()> {
         .unwrap_or(defaults::ZSWAP_ACCEPT_THRESHOLD);
 
     // Use config value if set, otherwise fall back to the well-tested default.
-    let max_pool_percent = config
-        .get_opt("zswap_max_pool_percent")
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(defaults::ZSWAP_MAX_POOL_PERCENT);
+    let max_pool_percent =
+        config.get_or("zswap_max_pool_percent", defaults::ZSWAP_MAX_POOL_PERCENT);
     let max_pool_str = max_pool_percent.to_string();
 
     info!(

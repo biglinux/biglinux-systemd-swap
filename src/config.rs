@@ -256,15 +256,24 @@ impl Config {
             .ok_or_else(|| ConfigError::MissingKey(key.to_string()))
     }
 
-    /// Get value as specific type
-    pub fn get_as<T: std::str::FromStr>(&self, key: &str) -> Result<T>
+    /// `key` parsed as `T`, or `default` when the key is unset or its value does
+    /// not parse. A value that does not parse is logged with the default kept,
+    /// so a typo in swap.conf never passes silently.
+    pub fn get_or<T>(&self, key: &str, default: T) -> T
     where
+        T: std::str::FromStr + std::fmt::Display,
         T::Err: std::fmt::Display,
     {
-        let value = self.get(key)?;
-        value
-            .parse()
-            .map_err(|e: T::Err| ConfigError::ParseError(key.to_string(), e.to_string()))
+        let Some(raw) = self.get_opt(key) else {
+            return default;
+        };
+        raw.trim().parse().unwrap_or_else(|e| {
+            warn!(
+                "Config: {}={:?} is invalid ({}); using {}",
+                key, raw, e, default
+            );
+            default
+        })
     }
 
     /// Get boolean value (yes/y/1/true = true)
@@ -395,7 +404,7 @@ mod tests {
         assert!(!cfg.get_bool("nonexistent"));
     }
 
-    // ── Config::get / get_opt / get_as ───────────────────────────────────────
+    // ── Config::get / get_opt / get_or ───────────────────────────────────────
 
     #[test]
     fn get_existing_key() {
@@ -422,14 +431,12 @@ mod tests {
     }
 
     #[test]
-    fn get_as_integer() {
-        let cfg = config_from_str("count=7");
-        assert_eq!(cfg.get_as::<u32>("count").unwrap(), 7u32);
-    }
-
-    #[test]
-    fn get_as_parse_error() {
-        let cfg = config_from_str("count=notanint");
-        assert!(cfg.get_as::<u32>("count").is_err());
+    fn get_or_parses_or_keeps_default() {
+        let cfg = config_from_str("count=7\nbad=notanint\nbig=300\nempty=");
+        assert_eq!(cfg.get_or::<u32>("count", 1), 7);
+        assert_eq!(cfg.get_or::<u32>("bad", 1), 1);
+        assert_eq!(cfg.get_or::<u8>("big", 85), 85);
+        assert_eq!(cfg.get_or::<u32>("empty", 1), 1);
+        assert_eq!(cfg.get_or::<u32>("missing", 1), 1);
     }
 }
