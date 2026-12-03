@@ -15,7 +15,7 @@ cargo doc --no-deps --all-features --workspace   # RUSTDOCFLAGS=-D warnings in C
 cargo deny check advisories bans licenses sources
 cargo audit -D warnings
 cargo machete --with-metadata
-bats tests/fstab_idempotent.bats                 # bash helper idempotency
+bats tests/*.bats                                 # bash helper: fstab idempotency, config reading
 ```
 
 CI mirror: `.github/workflows/ci.yml` (jobs: shellcheck, fmt, clippy, test,
