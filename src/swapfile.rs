@@ -26,6 +26,8 @@ pub enum SwapFileError {
     Systemd(#[from] crate::systemd::SystemdError),
     #[error("Invalid swapfile_path")]
     InvalidPath,
+    #[error("Invalid swapfile_chunk_size: {0}")]
+    InvalidChunkSize(String),
     #[error("Not enough space")]
     NoSpace,
 }
@@ -243,7 +245,7 @@ impl SwapFileConfig {
             .unwrap_or(defaults::SWAPFILE_CHUNK_SIZE)
             .to_string();
         let chunk_size =
-            parse_size_shared(&chunk_size_str).map_err(|_| SwapFileError::InvalidPath)?;
+            parse_size_shared(&chunk_size_str).map_err(SwapFileError::InvalidChunkSize)?;
         let chunk_size = chunk_size.max(512 * 1024 * 1024);
 
         let max_count: u32 = config
@@ -1520,6 +1522,15 @@ Overall:
     fn from_config_clamps_frequency_1_86400() {
         let c = cfg(&[("swapfile_frequency", "0")]);
         assert_eq!(SwapFileConfig::from_config(&c).unwrap().frequency, 1);
+    }
+
+    #[test]
+    fn from_config_names_a_bad_chunk_size() {
+        let c = cfg(&[("swapfile_chunk_size", "512MB")]);
+        assert!(matches!(
+            SwapFileConfig::from_config(&c),
+            Err(SwapFileError::InvalidChunkSize(_))
+        ));
     }
 
     #[test]
