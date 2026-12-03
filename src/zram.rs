@@ -707,7 +707,8 @@ impl ZramPool {
 
     /// `zram_size` in bytes: the most `disksize` the whole pool may reach.
     fn size_ceiling(&self) -> u64 {
-        self.ram_total * self.config.size_ceiling_percent as u64 / 100
+        let bytes = self.ram_total as u128 * self.config.size_ceiling_percent as u128 / 100;
+        u64::try_from(bytes).unwrap_or(u64::MAX)
     }
 
     /// Write `mem_limit_shares` to every device. Draining devices keep theirs
@@ -2629,6 +2630,16 @@ mod tests {
     fn expansion_never_exceeds_the_configured_ceiling() {
         assert_eq!(expansion_step(8 * GB, 0, 0, 6 * GB, 0), 6 * GB);
         assert_eq!(expansion_step(2 * GB, 0, 0, 0, 0), 0);
+    }
+
+    #[test]
+    fn size_ceiling_saturates_huge_zram_size() {
+        let (_dir, mut pool) = quota_pool(&[], 1);
+        pool.ram_total = 1 << 40;
+        pool.config.size_ceiling_percent = 150;
+        assert_eq!(pool.size_ceiling(), 3 << 39);
+        pool.config.size_ceiling_percent = u32::MAX;
+        assert_eq!(pool.size_ceiling(), u64::MAX);
     }
 
     #[test]

@@ -213,7 +213,10 @@ pub fn parse_size(s: &str) -> std::result::Result<u64, String> {
             .map_err(|_| format!("Invalid percentage: {}", s))?;
         let ram =
             crate::meminfo::get_ram_size().map_err(|e| format!("Failed to get RAM size: {}", e))?;
-        return Ok(ram * percent / 100);
+        return ram
+            .checked_mul(percent)
+            .map(|bytes| bytes / 100)
+            .ok_or_else(|| format!("Size too large: {}", s));
     }
 
     // Handle size with suffix (e.g., "1G", "512M")
@@ -227,10 +230,12 @@ pub fn parse_size(s: &str) -> std::result::Result<u64, String> {
             _ => None,
         };
         if let Some(m) = multiplier {
-            return num_part
+            let n = num_part
                 .parse::<u64>()
-                .map(|n| n * m)
-                .map_err(|_| format!("Invalid size: {}", s));
+                .map_err(|_| format!("Invalid size: {}", s))?;
+            return n
+                .checked_mul(m)
+                .ok_or_else(|| format!("Size too large: {}", s));
         }
     }
 
@@ -328,6 +333,14 @@ mod tests {
     fn parse_size_leading_plus_sign_accepted() {
         // `u64::from_str` accepts a leading '+', so this works by design.
         assert_eq!(parse_size("+10M").unwrap(), 10 * MB);
+    }
+
+    #[test]
+    fn parse_size_overflow_errors() {
+        // 2^24 TiB is 2^64 bytes, one past u64::MAX.
+        assert_eq!(parse_size("16777215T").unwrap(), u64::MAX - (1 << 40) + 1);
+        assert!(parse_size("16777216T").is_err());
+        assert!(parse_size(&format!("{}%", u64::MAX / 2)).is_err());
     }
 
     #[test]
