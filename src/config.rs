@@ -58,25 +58,17 @@ impl Config {
             crate::meminfo::get_ram_size().unwrap_or(0).to_string(),
         );
 
-        // Load default config
-        if Path::new(DEF_CONFIG).exists() {
-            if let Ok(cfg) = Self::parse_config(DEF_CONFIG, &system_vars) {
-                values.extend(cfg);
-            }
-        }
-
-        // Load /etc/systemd/swap.conf
-        if Path::new(ETC_CONFIG).exists() {
-            match Self::parse_config(ETC_CONFIG, &system_vars) {
-                Ok(cfg) => values.extend(cfg),
-                Err(e) => warn!("Could not load {}: {}", ETC_CONFIG, e),
-            }
-        }
-
-        for path in Self::fragments(&[VEN_SYSD, RUN_SYSD, ETC_SYSD]) {
+        // The vendor defaults, swap.conf, then the drop-ins: later wins.
+        let files = [DEF_CONFIG, ETC_CONFIG]
+            .into_iter()
+            .map(PathBuf::from)
+            .filter(|path| path.exists())
+            .chain(Self::fragments(&[VEN_SYSD, RUN_SYSD, ETC_SYSD]));
+        for path in files {
             info!("Load: {}", path.display());
-            if let Ok(cfg) = Self::parse_config(&path, &system_vars) {
-                values.extend(cfg);
+            match Self::parse_config(&path, &system_vars) {
+                Ok(cfg) => values.extend(cfg),
+                Err(e) => warn!("Could not load {}: {}", path.display(), e),
             }
         }
 
