@@ -833,7 +833,10 @@ impl SwapFile {
             );
             let far_from_triggers = free_ram > self.config.free_ram_perc.saturating_add(5)
                 && usage.as_ref().is_some_and(|u| {
-                    u.swap_free > 2 * headroom_floor(u.swap_total, self.config.chunk_size)
+                    // With no swap at all, only RAM can trigger a file: waiting
+                    // on SwapFree would keep a host with no files at 1 s.
+                    (u.swap_total == 0 && swap_files.is_empty())
+                        || u.swap_free > 2 * headroom_floor(u.swap_total, self.config.chunk_size)
                 })
                 && disk_free_percent >= self.config.free_swap_perc.saturating_add(10)
                 && (swap_files.is_empty() || swap_files.iter().any(|f| f.usage_percent() < 75));
