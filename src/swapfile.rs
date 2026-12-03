@@ -788,6 +788,9 @@ impl SwapFile {
 
             // Get individual file statistics from /proc/swaps
             let swap_files = self.get_swapfiles_info();
+            // What is active, not what was asked for: a file whose activation
+            // failed must not count toward `max_count` or `min_count`.
+            self.allocated = swap_files.len() as u32;
 
             // How full OUR files are, from their own /proc/swaps rows.
             //
@@ -830,7 +833,8 @@ impl SwapFile {
                     u.swap_free > 2 * headroom_floor(u.swap_total, self.config.chunk_size)
                 })
                 && disk_free_percent >= self.config.free_swap_perc.saturating_add(10)
-                && (swap_files.is_empty() || swap_files.iter().any(|f| f.usage_percent() < 75));
+                && (swap_files.is_empty() || swap_files.iter().any(|f| f.usage_percent() < 75))
+                && !self.below_minimum();
             settled = !woke && far_from_triggers && swap_held_still(last_reading, reading);
             last_reading = Some(reading);
 
@@ -912,6 +916,21 @@ impl SwapFile {
                     if self.create_swapfile(size, true).is_ok() {
                         self.last_creation = Some(Instant::now());
                         self.cooldown_secs = 30;
+                    }
+                    continue;
+                }
+
+                // MINIMUM TRIGGER: the files the start could not create, after
+                // a transient mkswap or swapon failure, retried under the
+                // creation backoff.
+                if self.below_minimum() && !self.expansion_held(false) {
+                    info!(
+                        "swapFC: {} of {} minimum file(s) active - creating one",
+                        self.allocated, self.config.min_count
+                    );
+                    settled = false;
+                    if self.create_swapfile(self.config.chunk_size, false).is_ok() {
+                        self.last_creation = Some(Instant::now());
                     }
                     continue;
                 }
@@ -1169,6 +1188,10 @@ impl SwapFile {
         self.creation_retry = None;
         notify_status("Monitoring memory status...");
         Ok(())
+    }
+
+    fn below_minimum(&self) -> bool {
+        self.allocated < self.config.min_count
     }
 
     /// Whether expansion waits: after a refused or failed allocation, or a file
