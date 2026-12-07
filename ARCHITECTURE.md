@@ -144,7 +144,13 @@ sizes are `u64`, paths are `Path`, unit names are first run through
 | `fallocate`      | `swapfile.rs`                       | `fallocate --length <size-bytes> -- <path>` (btrfs swap files); size is `u64`. |
 
 `swapoff` is not spawned: it is the `libc::swapoff` syscall in
-`systemd.rs::swapoff`, the crate's one `unsafe` block (H1).
+`systemd.rs::swap_syscall`, the crate's one `unsafe` block (H1). The same
+block runs `swapon` on an empty path for `systemd.rs::swap_area_free`: the
+kernel keeps at most MAX_SWAPFILES swap areas (24 with the linux-big
+configuration), shared by zram devices and swap files, and answers EPERM
+once none is left. Both monitors ask before they add a device or file, and
+`activate_swap` asks after a failed swapon, so a file that cannot be activated
+is removed with its unit instead of being written again on every tick.
 
 `--dry-run` is honoured by never entering the mutating paths: `start
 --dry-run` runs the read-only `dry_run_plan()`. A few zram leaves (writeback, `mem_limit` writes, orphan sweep) also
@@ -153,7 +159,7 @@ check `systemd_swap::is_dry_run()` as a second guard; the rest do not.
 ## 6. Security posture
 
 - `#![deny(unsafe_code)]` in `lib.rs`; the one `unsafe` block is the
-  `libc::swapoff` call in `systemd.rs`, under a local `#[allow]` (INVARIANTS H1).
+  `libc::swapoff`/`libc::swapon` call in `systemd.rs`, under a local `#[allow]` (INVARIANTS H1).
 - Argv: every spawned command uses fixed string literals for flags; only
   typed values (paths, parsed `u64` sizes, validated unit names) flow in.
   Shell interpolation is impossible.

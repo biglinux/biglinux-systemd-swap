@@ -35,7 +35,7 @@ Behaviour under memory pressure is checked by hand on a test machine with
 | `autoconfig.rs` | Hardware detect → `RecommendedConfig` → `SwapMode` |
 | `meminfo.rs` | `/proc/meminfo` + `/proc/cpuinfo` readers, `PressureWait` (PSI trigger), `Backoff` |
 | `helpers.rs` | Root check, `run_cmd_output` argv helper, findmnt cache, log macros |
-| `systemd.rs` | `systemctl` wrapper, `systemd-escape`, `sd-notify`, sole `unsafe` (`libc::swapoff`) |
+| `systemd.rs` | `systemctl` wrapper, `systemd-escape`, `sd-notify`, swap-area probe, sole `unsafe` (`libc::swapoff`/`swapon`) |
 | `zram.rs` | ZramPool state machine + monitor |
 | `zswap.rs` | zswap sysfs writes, backup/restore |
 | `swapfile.rs` | swapfc engine (btrfs NOCOW, preallocated files), mkswap/swapon cycle |

@@ -139,7 +139,11 @@ symbolic link or a directory holding files; a deeper path is only created. The
 service writes only to /swapfile: another path needs a drop-in that adds it to
 .BR ReadWritePaths= .
 .IP swapfile_chunk_size=
-Size of each file (default 512M).
+Smallest file (default 512M). On btrfs, a file added because the files fill
+up is half the size of what they already hold, so a long pressure episode uses
+few of the kernel's swap areas. The kernel keeps at most 32 swap areas minus
+the types its configuration reserves (24 on common distribution kernels),
+shared with the zram devices; while all are in use no device or file is added.
 .IP swapfile_max_count=
 Most files at once, capped at 28 (default 28).
 .IP swapfile_min_count=

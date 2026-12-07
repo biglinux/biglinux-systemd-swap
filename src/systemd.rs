@@ -4,10 +4,11 @@
 //! rest of the codebase never shells out to systemd directly.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use thiserror::Error;
 
@@ -44,6 +45,8 @@ pub enum SystemdError {
     Helper(#[from] crate::helpers::HelperError),
     #[error("Command failed: {0}")]
     CommandFailed(String),
+    #[error("the kernel has no swap area left")]
+    NoSwapArea,
 }
 
 pub type Result<T> = std::result::Result<T, SystemdError>;
@@ -86,6 +89,10 @@ pub fn systemctl(action: SystemctlAction, unit: &str) -> Result<()> {
 /// `/zram1` and `/1`, systemd invented `zram1.swap` and `1.swap` for them and
 /// failed to swap them off at shutdown. 110 ms on the notebook, against 890 ms
 /// for the `daemon-reload` it runs ahead of.
+///
+/// A swapon refused because every swap area is taken returns
+/// [`SystemdError::NoSwapArea`] and removes the unit: systemd could only fail
+/// the same way, so the caller drops the device or file.
 pub fn activate_swap(
     what: &str,
     priority: Option<i32>,
@@ -110,6 +117,12 @@ pub fn activate_swap(
     argv.push(what);
     let swapped_on = match run_cmd_output(&argv) {
         Ok(_) => true,
+        // systemd-run can fail on its own after its swapon took the last area.
+        Err(e) if !swap_area_free() && !is_active_swap(what) => {
+            warn!("swapon {} failed ({}): no swap area left", what, e);
+            remove_swap_unit(&Path::new(RUN_SYSD).join("system").join(unit_name));
+            return Err(SystemdError::NoSwapArea);
+        }
         Err(e) => {
             warn!("swapon {} failed ({}); leaving it to systemd", what, e);
             false
@@ -239,22 +252,67 @@ fn remove_unit_files(system_dir: &Path, unit_path: &Path) {
     }
 }
 
+/// Whether the last [`swap_area_free`] found every swap area taken, so each
+/// change is logged once.
+static SWAP_AREAS_FULL: AtomicBool = AtomicBool::new(false);
+
+/// Whether the kernel has a swap area left for one more zram device or file.
+///
+/// The kernel keeps at most MAX_SWAPFILES areas, 32 minus the swap types its
+/// configuration reserves (24 on linux-big), and swapon(2) refuses with EPERM
+/// past that. It claims the area before it reads the path, so an empty path asks
+/// without activating anything: EPERM when none is left, ENOENT otherwise. Root
+/// only, since swapon(2) answers EPERM without CAP_SYS_ADMIN too. The probe
+/// holds an area while it runs, so with one left a racing swapon can fail.
+pub fn swap_area_free() -> bool {
+    let full = swap_syscall(c"", true).is_err_and(|e| e.raw_os_error() == Some(libc::EPERM));
+    if SWAP_AREAS_FULL.swap(full, Ordering::Relaxed) != full {
+        let active = crate::meminfo::active_swaps().len();
+        if full {
+            warn!(
+                "No swap area left ({} active): zram and swap files grow again once one is released",
+                active
+            );
+        } else {
+            info!("A swap area is free again ({} in use)", active);
+        }
+    }
+    !full
+}
+
+/// Whether /proc/swaps lists `what`.
+fn is_active_swap(what: &str) -> bool {
+    crate::meminfo::active_swaps()
+        .iter()
+        .any(|swap| swap.name == Path::new(what))
+}
+
 /// Disable a swap device using the swapoff(2) syscall directly
 pub fn swapoff(device: &str) -> Result<()> {
     let c_path = CString::new(device).map_err(|_| {
         SystemdError::CommandFailed(format!("invalid path for swapoff: {}", device))
     })?;
-    // SAFETY: c_path is a valid NUL-terminated C string; swapoff(2) is a documented Linux syscall.
+    swap_syscall(&c_path, false)
+        .map_err(|err| SystemdError::CommandFailed(format!("swapoff {} failed: {}", device, err)))
+}
+
+/// swapon(2) without flags when `on`, else swapoff(2): the crate's one
+/// `unsafe` block (INVARIANTS H1.1).
+fn swap_syscall(path: &CStr, on: bool) -> std::io::Result<()> {
+    // SAFETY: `path` is a NUL-terminated C string borrowed for the whole call;
+    // both syscalls only read it.
     #[allow(unsafe_code)]
-    let ret = unsafe { libc::swapoff(c_path.as_ptr()) };
+    let ret = unsafe {
+        if on {
+            libc::swapon(path.as_ptr(), 0)
+        } else {
+            libc::swapoff(path.as_ptr())
+        }
+    };
     if ret == 0 {
         Ok(())
     } else {
-        let err = std::io::Error::last_os_error();
-        Err(SystemdError::CommandFailed(format!(
-            "swapoff {} failed: {}",
-            device, err
-        )))
+        Err(std::io::Error::last_os_error())
     }
 }
 
@@ -288,6 +346,18 @@ mod tests {
         for wants in WANTS_DIRS {
             assert!(fs::symlink_metadata(link(wants)).is_err());
         }
+    }
+
+    #[test]
+    #[ignore = "needs root: without CAP_SYS_ADMIN swapon(2) answers EPERM"]
+    fn probe_finds_a_free_area_and_activates_nothing() {
+        let before = crate::meminfo::active_swaps();
+        assert!(swap_area_free());
+        let after = crate::meminfo::active_swaps();
+        assert_eq!(
+            before.iter().map(|s| &s.name).collect::<Vec<_>>(),
+            after.iter().map(|s| &s.name).collect::<Vec<_>>()
+        );
     }
 
     #[test]

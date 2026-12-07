@@ -13,7 +13,9 @@ use crate::defaults;
 use crate::helpers::{
     force_remove, get_fstype, makedirs, parse_size, read_file, run_cmd_output, MB,
 };
-use crate::systemd::{activate_swap, gen_swap_unit, systemctl, SystemctlAction};
+use crate::systemd::{
+    activate_swap, gen_swap_unit, swap_area_free, systemctl, SystemctlAction, SystemdError,
+};
 use crate::{debug, error, info, warn};
 
 const ZRAM_MODULE: &str = "/sys/module/zram";
@@ -1286,16 +1288,14 @@ impl ZramPool {
         let disksize_path = format!("{}/disksize", sysfs_path);
         if let Err(e) = std::fs::write(&disksize_path, disksize.to_string()) {
             error!("ZramPool: failed to set disksize for zram{}: {}", new_id, e);
-            self.release_backing_store(&sysfs_path, new_id);
-            let _ = std::fs::write(format!("{}/reset", sysfs_path), "1");
+            self.discard_new_device(&sysfs_path, new_id);
             return Err(ZramError::ZramctlFailed(
                 "Failed to set disksize".to_string(),
             ));
         }
 
         if let Err(e) = run_cmd_output(&["mkswap", &dev_path]) {
-            self.release_backing_store(&sysfs_path, new_id);
-            let _ = std::fs::write(format!("{}/reset", sysfs_path), "1");
+            self.discard_new_device(&sysfs_path, new_id);
             return Err(e.into());
         }
 
@@ -1314,7 +1314,13 @@ impl ZramPool {
             "zram",
         )?;
 
-        activate_swap(&dev_path, Some(priority), true, &unit_name)?;
+        if let Err(e) = activate_swap(&dev_path, Some(priority), true, &unit_name) {
+            // Not handed to systemd: activate_swap removed the unit.
+            if matches!(e, SystemdError::NoSwapArea) {
+                self.discard_new_device(&sysfs_path, new_id);
+            }
+            return Err(e.into());
+        }
 
         let device = ZramDevice {
             id: new_id,
@@ -1359,6 +1365,13 @@ impl ZramPool {
         self.share_mem_limit_across();
 
         Ok(())
+    }
+
+    /// Take back a device `create_device` set up but never put to use.
+    fn discard_new_device(&self, sysfs_path: &str, id: u32) {
+        self.release_backing_store(sysfs_path, id);
+        let _ = std::fs::write(format!("{}/reset", sysfs_path), "1");
+        let _ = std::fs::write(ZRAM_HOT_REMOVE, id.to_string());
     }
 
     /// Number of active (non-draining) devices
@@ -1485,7 +1498,8 @@ impl ZramPool {
             }
         }
 
-        true
+        // 6. An area left for the device: swap files share the kernel's limit.
+        swap_area_free()
     }
 
     /// Expand the pool by adding a new ZRAM device
