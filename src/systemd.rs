@@ -25,6 +25,7 @@ pub enum SystemctlAction {
     Start,
     Stop,
     DaemonReload,
+    ResetFailed,
 }
 
 impl SystemctlAction {
@@ -33,6 +34,7 @@ impl SystemctlAction {
             Self::Start => "start",
             Self::Stop => "stop",
             Self::DaemonReload => "daemon-reload",
+            Self::ResetFailed => "reset-failed",
         }
     }
 }
@@ -72,6 +74,17 @@ pub fn systemctl(action: SystemctlAction, unit: &str) -> Result<()> {
         run_cmd_output(&["systemctl", action.as_str(), unit])?;
     }
     Ok(())
+}
+
+/// Whether systemd holds `unit` stopped, `inactive` or `failed`, with no job
+/// running for it; false when systemctl cannot say.
+pub fn unit_stopped(unit: &str) -> bool {
+    run_cmd_output(&["systemctl", "show", "--property=ActiveState,Job", unit]).is_ok_and(|out| {
+        let stopped = out
+            .lines()
+            .any(|line| line == "ActiveState=inactive" || line == "ActiveState=failed");
+        stopped && out.lines().any(|line| line == "Job=")
+    })
 }
 
 /// Put a swap device or file to use at once, then hand its unit to systemd.

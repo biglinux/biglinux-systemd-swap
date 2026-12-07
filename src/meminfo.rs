@@ -139,7 +139,12 @@ pub struct SwapArea {
 /// The active swap areas, in the kernel's order; empty when `/proc/swaps`
 /// cannot be read.
 pub fn active_swaps() -> Vec<SwapArea> {
-    std::fs::read("/proc/swaps").map_or_else(|_| Vec::new(), |bytes| parse_swaps(&bytes))
+    read_active_swaps().unwrap_or_default()
+}
+
+/// The active swap areas, or the error that kept `/proc/swaps` from being read.
+pub fn read_active_swaps() -> std::io::Result<Vec<SwapArea>> {
+    std::fs::read("/proc/swaps").map(|bytes| parse_swaps(&bytes))
 }
 
 /// Bytes, not text: a path is any bytes but NUL, so one name that is not

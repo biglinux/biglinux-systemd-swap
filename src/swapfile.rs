@@ -14,8 +14,8 @@ use crate::helpers::{
 };
 use crate::meminfo::MemInfo;
 use crate::systemd::{
-    activate_swap, gen_swap_unit, notify_ready, notify_status, swap_area_free, swapoff,
-    SystemdError,
+    activate_swap, gen_swap_unit, notify_ready, notify_status, remove_swap_unit, swap_area_free,
+    swapoff, systemctl, unit_stopped, SystemctlAction, SystemdError,
 };
 use crate::{debug, info, is_shutdown, warn};
 
@@ -477,6 +477,14 @@ impl SwapFile {
             }
         }
 
+        // The kernel lists a swap file by its resolved path; ours must match
+        // for the file to count as active.
+        let mut swapfile_config = swapfile_config;
+        swapfile_config.path = fs::canonicalize(&swapfile_config.path)?;
+        if !validate_swapfile_path(&swapfile_config.path) {
+            return Err(SwapFileError::InvalidPath);
+        }
+
         // Check if ZSWAP is active
         let is_zswap_active = crate::zswap::is_enabled();
         if is_zswap_active {
@@ -512,9 +520,14 @@ impl SwapFile {
 
     /// Read information about all swap files from /proc/swaps
     fn get_swapfiles_info(&self) -> Vec<SwapFileInfo> {
+        self.own_files(crate::meminfo::active_swaps())
+    }
+
+    /// Our files among the kernel's swap areas.
+    fn own_files(&self, areas: Vec<crate::meminfo::SwapArea>) -> Vec<SwapFileInfo> {
         let mut files = Vec::new();
 
-        for swap in crate::meminfo::active_swaps() {
+        for swap in areas {
             // The kernel prints the path as seen from the mount namespace
             // that ran swapon. Our swapon runs in this unit's namespace, where
             // the swap directory is a mount of its own, so a file a previous
@@ -632,20 +645,8 @@ impl SwapFile {
         }
 
         force_remove(path, false);
-
-        // Clean up systemd unit
-        if let Some(idx) = file_index {
-            // The whole tag line: a substring test for `swapfile_1` also
-            // matched `swapfile_12` and deleted that file's unit instead.
-            let tag_line = format!("# Tag=swapfile_{}", idx);
-            for unit_path in crate::helpers::find_swap_units() {
-                if let Ok(content) = crate::helpers::read_file(&unit_path) {
-                    if content.lines().any(|line| line.trim() == tag_line) {
-                        crate::systemd::remove_swap_unit(Path::new(&unit_path));
-                        break;
-                    }
-                }
-            }
+        if let Some(unit) = file_index.and_then(|index| own_unit(index, path)) {
+            remove_swap_unit(&unit);
         }
 
         self.allocated = self.allocated.saturating_sub(1);
@@ -657,10 +658,13 @@ impl SwapFile {
 
     /// Index of one of our swap files: its file name.
     fn find_file_index(&self, path: &Path) -> Option<u32> {
-        if !path.starts_with(&self.config.path) {
+        if path.parent() != Some(self.config.path.as_path()) {
             return None;
         }
-        path.file_name()?.to_string_lossy().parse().ok()
+        // Only the names this daemon writes: `01` or `+1` would name file 1.
+        let name = path.file_name()?.to_str()?;
+        let index: u32 = name.parse().ok()?;
+        (index > 0 && index.to_string() == name).then_some(index)
     }
 
     /// Active files that are ours: numbered, in our directory.
@@ -696,7 +700,7 @@ impl SwapFile {
 
         // Remove physical files in our directory that are NOT in /proc/swaps.
         // These are stale from crashes or force-reboots and waste disk space.
-        self.cleanup_stale_disk_files();
+        self.remove_inactive_files(&self.get_swapfiles_info());
 
         while self.allocated < self.config.min_count {
             if let Err(e) = self.create_swapfile(self.config.chunk_size, false) {
@@ -749,29 +753,51 @@ impl SwapFile {
         }
     }
 
-    /// Remove physical files in our directory that are NOT in /proc/swaps.
-    /// These are leftovers from force-reboots, crashes, or old benchmark sessions.
-    fn cleanup_stale_disk_files(&self) {
-        let active_swaps = self.get_swapfiles_info();
-
-        let active: std::collections::HashSet<PathBuf> =
-            active_swaps.iter().map(|f| f.path.clone()).collect();
-
+    /// Our numbered files in the swap directory that the kernel does not list.
+    fn inactive_files(&self, active: &[SwapFileInfo]) -> Vec<(u32, PathBuf)> {
         let Ok(entries) = std::fs::read_dir(&self.config.path) else {
-            return;
+            return Vec::new();
         };
+        entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .map(|entry| entry.path())
+            .filter(|path| active.iter().all(|f| &f.path != path))
+            .filter_map(|path| Some((self.find_file_index(&path)?, path)))
+            .collect()
+    }
 
-        for entry in entries.flatten() {
-            let path = entry.path();
-            // Only touch numeric-named files (our swapfiles)
-            let is_ours = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.parse::<u32>().is_ok())
-                .unwrap_or(false);
-            if is_ours && !active.contains(&path) {
-                info!("swapFC: removing stale disk file {}", path.display());
-                force_remove(&path, false);
+    /// Remove our files the kernel does not list, with their units: left by a
+    /// crash, a reboot, a swapon that failed or a swapoff run by hand. A file
+    /// goes only when a fresh read of /proc/swaps still leaves it out and
+    /// systemd holds its unit stopped: a start job may still be activating it.
+    fn remove_inactive_files(&self, active: &[SwapFileInfo]) {
+        for (index, path) in self.inactive_files(active) {
+            let Ok(areas) = crate::meminfo::read_active_swaps() else {
+                return;
+            };
+            if self.own_files(areas).iter().any(|f| f.path == path) {
+                continue;
+            }
+            let unit = own_unit(index, &path);
+            let unit_name = unit
+                .as_deref()
+                .and_then(Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned());
+            if unit_name.as_deref().is_some_and(|name| !unit_stopped(name)) {
+                continue;
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => info!("swapFC: removed {}: not in use as swap", path.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    warn!("swapFC: cannot remove {}: {}", path.display(), e);
+                    continue;
+                }
+            }
+            if let (Some(unit), Some(unit_name)) = (unit, unit_name) {
+                remove_swap_unit(&unit);
+                let _ = systemctl(SystemctlAction::ResetFailed, &unit_name);
             }
         }
     }
@@ -816,6 +842,7 @@ impl SwapFile {
             // failed must not count toward `max_count`, or no trigger could
             // replace it.
             self.allocated = self.own_file_count(&swap_files);
+            self.remove_inactive_files(&swap_files);
 
             // How full OUR files are, from their own /proc/swaps rows.
             //
@@ -1137,10 +1164,17 @@ impl SwapFile {
         // The lowest number no active file of ours holds. `allocated + 1` was
         // used before, and after contraction left only `/swapfile/3` a restart
         // counted three files and shed the one real file as surplus.
+        // A numbered file still on disk keeps its index: it may have a start
+        // job running.
+        let on_disk: Vec<PathBuf> = fs::read_dir(&self.config.path)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<_>>()?;
         let in_use: Vec<u32> = self
             .get_swapfiles_info()
-            .iter()
-            .filter_map(|f| self.find_file_index(&f.path))
+            .into_iter()
+            .map(|f| f.path)
+            .chain(on_disk)
+            .filter_map(|path| self.find_file_index(&path))
             .collect();
         let index = (1..).find(|n| !in_use.contains(n)).unwrap_or(1);
 
@@ -1163,9 +1197,6 @@ impl SwapFile {
         self.allocated += 1;
 
         let swapfile_path = self.config.path.join(index.to_string());
-
-        // Remove if exists
-        force_remove(&swapfile_path, false);
 
         // One cleanup for every failure: a partial file would hold disk space
         // and the counters would name a swap file that does not exist.
@@ -1221,8 +1252,8 @@ impl SwapFile {
                 self.allocated -= 1;
                 return Err(SystemdError::NoSwapArea.into());
             }
-            // The file stays: systemctl may have stopped waiting for a start
-            // that still activates it. The next daemon start sweeps it if not.
+            // The file stays for the next pass, which removes it unless systemd
+            // still runs its start job.
             Err(e) => {
                 self.hold_creation_after_failure(urgent);
                 return Err(e.into());
@@ -1306,6 +1337,24 @@ impl SwapFile {
         }
         Ok(())
     }
+}
+
+/// The unit `gen_swap_unit` wrote for swap file `index` at `path`.
+fn own_unit(index: u32, path: &Path) -> Option<PathBuf> {
+    // The whole tag line: a substring test for `swapfile_1` also matched
+    // `swapfile_12` and deleted that file's unit instead. The path tells
+    // apart a unit left from another `swapfile_path` with the same number.
+    let tag_line = format!("# Tag=swapfile_{}", index);
+    let what_line = format!("What={}", path.display());
+    crate::helpers::find_swap_units()
+        .into_iter()
+        .find(|unit| {
+            crate::helpers::read_file(unit).is_ok_and(|content| {
+                content.lines().any(|line| line.trim() == tag_line)
+                    && content.lines().any(|line| line.trim() == what_line)
+            })
+        })
+        .map(PathBuf::from)
 }
 
 /// Check if path is a btrfs subvolume
@@ -1431,6 +1480,26 @@ mod tests {
         assert_eq!(
             candidate.map(|f| f.path.as_path()),
             Some(Path::new("/swapfile/9"))
+        );
+    }
+
+    #[test]
+    fn inactive_files_are_our_unlisted_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        // `01` and `+1` would parse as file 1, which is active.
+        for name in ["1", "4", "0", "01", "+1", "zram-writeback-1"] {
+            fs::write(dir.path().join(name), b"").unwrap();
+        }
+        fs::create_dir(dir.path().join("5")).unwrap();
+        let mut swapfc = swapfc();
+        swapfc.config.path = dir.path().to_path_buf();
+        let active = [SwapFileInfo {
+            path: dir.path().join("1"),
+            ..info(512 * MB, 0)
+        }];
+        assert_eq!(
+            swapfc.inactive_files(&active),
+            vec![(4, dir.path().join("4"))]
         );
     }
 
