@@ -89,9 +89,9 @@ install: build files
 uninstall: ## Delete systemd-swap (stop systemd-swap first)
 uninstall:
 	! systemctl is-active --quiet systemd-swap.service
+	rm -fv $(OLD_SYSCTL_T)
 	rm -v $(BIN_T) $(PRE_BIN_T) $(SVC_T) $(PRE_SVC_T) $(DFL_T) $(CNF_T) $(MAN5_T) $(MAN8_T)
 	rm -rv $(DESTDIR)$(datadir)/systemd-swap
-	rm -fv $(OLD_SYSCTL_T)
 
 clean: ## Remove generated files
 ifdef REPO
