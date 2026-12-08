@@ -4,11 +4,11 @@
 //! rest of the codebase never shells out to systemd directly.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use thiserror::Error;
 
@@ -25,6 +25,7 @@ pub enum SystemctlAction {
     Start,
     Stop,
     DaemonReload,
+    ResetFailed,
 }
 
 impl SystemctlAction {
@@ -33,6 +34,7 @@ impl SystemctlAction {
             Self::Start => "start",
             Self::Stop => "stop",
             Self::DaemonReload => "daemon-reload",
+            Self::ResetFailed => "reset-failed",
         }
     }
 }
@@ -45,6 +47,8 @@ pub enum SystemdError {
     Helper(#[from] crate::helpers::HelperError),
     #[error("Command failed: {0}")]
     CommandFailed(String),
+    #[error("the kernel has no swap area left")]
+    NoSwapArea,
 }
 
 pub type Result<T> = std::result::Result<T, SystemdError>;
@@ -64,26 +68,23 @@ pub fn notify_status(status: &str) {
 
 /// Run a systemctl sub-command, optionally targeting a unit.
 pub fn systemctl(action: SystemctlAction, unit: &str) -> Result<()> {
-    let action_str = action.as_str();
-    let mut cmd = Command::new("systemctl");
-    cmd.stdout(Stdio::null()).stderr(Stdio::null());
-
     if matches!(action, SystemctlAction::DaemonReload) {
-        cmd.arg(action_str);
+        run_cmd_output(&["systemctl", action.as_str()])?;
     } else {
-        cmd.arg(action_str).arg(unit);
+        run_cmd_output(&["systemctl", action.as_str(), unit])?;
     }
+    Ok(())
+}
 
-    let status = cmd.status()?;
-
-    if status.success() {
-        Ok(())
-    } else {
-        Err(SystemdError::CommandFailed(format!(
-            "systemctl {} {} failed with {}",
-            action_str, unit, status
-        )))
-    }
+/// Whether systemd holds `unit` stopped, `inactive` or `failed`, with no job
+/// running for it; false when systemctl cannot say.
+pub fn unit_stopped(unit: &str) -> bool {
+    run_cmd_output(&["systemctl", "show", "--property=ActiveState,Job", unit]).is_ok_and(|out| {
+        let stopped = out
+            .lines()
+            .any(|line| line == "ActiveState=inactive" || line == "ActiveState=failed");
+        stopped && out.lines().any(|line| line == "Job=")
+    })
 }
 
 /// Put a swap device or file to use at once, then hand its unit to systemd.
@@ -101,6 +102,10 @@ pub fn systemctl(action: SystemctlAction, unit: &str) -> Result<()> {
 /// `/zram1` and `/1`, systemd invented `zram1.swap` and `1.swap` for them and
 /// failed to swap them off at shutdown. 110 ms on the notebook, against 890 ms
 /// for the `daemon-reload` it runs ahead of.
+///
+/// A swapon refused because every swap area is taken returns
+/// [`SystemdError::NoSwapArea`] and removes the unit: systemd could only fail
+/// the same way, so the caller drops the device or file.
 pub fn activate_swap(
     what: &str,
     priority: Option<i32>,
@@ -123,11 +128,33 @@ pub fn activate_swap(
         argv.push("--discard");
     }
     argv.push(what);
-    if let Err(e) = run_cmd_output(&argv) {
-        warn!("swapon {} failed ({}); leaving it to systemd", what, e);
+    let swapped_on = match run_cmd_output(&argv) {
+        Ok(_) => true,
+        // systemd-run can fail on its own after its swapon took the last area.
+        Err(e) if !swap_area_free() && listed_inactive(what) => {
+            warn!("swapon {} failed ({}): no swap area left", what, e);
+            remove_swap_unit(&Path::new(RUN_SYSD).join("system").join(unit_name));
+            return Err(SystemdError::NoSwapArea);
+        }
+        Err(e) => {
+            warn!("swapon {} failed ({}); leaving it to systemd", what, e);
+            false
+        }
+    };
+    let handed_over = systemctl(SystemctlAction::DaemonReload, "")
+        .and_then(|()| systemctl(SystemctlAction::Start, unit_name));
+    match handed_over {
+        // The swap is in use either way; an error here would make the caller
+        // drop a device or file the kernel is already writing to.
+        Err(e) if swapped_on => {
+            warn!(
+                "{} is in use, but systemd did not start {}: {}",
+                what, unit_name, e
+            );
+            Ok(())
+        }
+        result => result,
     }
-    systemctl(SystemctlAction::DaemonReload, "")?;
-    systemctl(SystemctlAction::Start, unit_name)
 }
 
 /// Device type for swap unit
@@ -165,11 +192,7 @@ pub fn gen_swap_unit(
     };
 
     // Get unit name using systemd-escape
-    let unit_name = Command::new("systemd-escape")
-        .args(["-p", "--suffix=swap", &what_str])
-        .stdout(Stdio::piped())
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())?;
+    let unit_name = run_cmd_output(&["systemd-escape", "-p", "--suffix=swap", &what_str])?;
 
     let unit_path = format!("{}/system/{}", RUN_SYSD, unit_name);
 
@@ -200,12 +223,12 @@ TimeoutSec=1h
     write_file(&unit_path, &content)?;
 
     // Create symlinks
-    let wants_dir = format!("{}/system/swap.target.wants", RUN_SYSD);
+    let wants_dir = format!("{}/system/{}", RUN_SYSD, WANTS_DIRS[0]);
     makedirs(&wants_dir)?;
     relative_symlink(&unit_path, format!("{}/{}", wants_dir, unit_name))?;
 
     if matches!(device_type, DeviceType::File) {
-        let local_fs_dir = format!("{}/system/local-fs.target.wants", RUN_SYSD);
+        let local_fs_dir = format!("{}/system/{}", RUN_SYSD, WANTS_DIRS[1]);
         makedirs(&local_fs_dir)?;
         relative_symlink(&unit_path, format!("{}/{}", local_fs_dir, unit_name))?;
     }
@@ -214,28 +237,141 @@ TimeoutSec=1h
     Ok(unit_name)
 }
 
+/// The `.wants` directories `gen_swap_unit` links a unit into.
+const WANTS_DIRS: [&str; 2] = ["swap.target.wants", "local-fs.target.wants"];
+
+/// Remove the unit file at `unit_path` and the `.wants` links `gen_swap_unit`
+/// made to it: a link left behind points at nothing. A same-named link to
+/// another file stays.
+pub fn remove_swap_unit(unit_path: &Path) {
+    remove_unit_files(&Path::new(RUN_SYSD).join("system"), unit_path);
+}
+
+fn remove_unit_files(system_dir: &Path, unit_path: &Path) {
+    let Some(unit_name) = unit_path.file_name() else {
+        return;
+    };
+    if let Ok(target) = fs::canonicalize(unit_path) {
+        for dir in WANTS_DIRS {
+            let link = system_dir.join(dir).join(unit_name);
+            if fs::canonicalize(&link).is_ok_and(|to| to == target) {
+                let _ = fs::remove_file(link);
+            }
+        }
+    }
+    match fs::remove_file(unit_path) {
+        Ok(()) => info!("Removed swap unit {}", unit_path.display()),
+        Err(e) => warn!("Cannot remove swap unit {}: {}", unit_path.display(), e),
+    }
+}
+
+/// Whether the last [`swap_area_free`] found every swap area taken, so each
+/// change is logged once.
+static SWAP_AREAS_FULL: AtomicBool = AtomicBool::new(false);
+
+/// Whether the kernel has a swap area left for one more zram device or file.
+///
+/// The kernel keeps at most MAX_SWAPFILES areas, 32 minus the swap types its
+/// configuration reserves (24 on linux-big), and swapon(2) refuses with EPERM
+/// past that. It claims the area before it reads the path, so an empty path asks
+/// without activating anything: EPERM when none is left, ENOENT otherwise. Root
+/// only, since swapon(2) answers EPERM without CAP_SYS_ADMIN too. The probe
+/// holds an area while it runs, so with one left a racing swapon can fail.
+pub fn swap_area_free() -> bool {
+    let full = swap_syscall(c"", true).is_err_and(|e| e.raw_os_error() == Some(libc::EPERM));
+    if SWAP_AREAS_FULL.swap(full, Ordering::Relaxed) != full {
+        let active = crate::meminfo::active_swaps().len();
+        if full {
+            warn!(
+                "No swap area left ({} active): zram and swap files grow again once one is released",
+                active
+            );
+        } else {
+            info!("A swap area is free again ({} in use)", active);
+        }
+    }
+    !full
+}
+
+/// Whether /proc/swaps was read and does not list `what`: a list that could
+/// not be read proves nothing, and the caller would drop a live swap.
+fn listed_inactive(what: &str) -> bool {
+    crate::meminfo::read_active_swaps()
+        .is_ok_and(|swaps| !swaps.iter().any(|swap| swap.name == Path::new(what)))
+}
+
 /// Disable a swap device using the swapoff(2) syscall directly
 pub fn swapoff(device: &str) -> Result<()> {
     let c_path = CString::new(device).map_err(|_| {
         SystemdError::CommandFailed(format!("invalid path for swapoff: {}", device))
     })?;
-    // SAFETY: c_path is a valid NUL-terminated C string; swapoff(2) is a documented Linux syscall.
+    swap_syscall(&c_path, false)
+        .map_err(|err| SystemdError::CommandFailed(format!("swapoff {} failed: {}", device, err)))
+}
+
+/// swapon(2) without flags when `on`, else swapoff(2): the crate's one
+/// `unsafe` block (INVARIANTS H1.1).
+fn swap_syscall(path: &CStr, on: bool) -> std::io::Result<()> {
+    // SAFETY: `path` is a NUL-terminated C string borrowed for the whole call;
+    // both syscalls only read it.
     #[allow(unsafe_code)]
-    let ret = unsafe { libc::swapoff(c_path.as_ptr()) };
+    let ret = unsafe {
+        if on {
+            libc::swapon(path.as_ptr(), 0)
+        } else {
+            libc::swapoff(path.as_ptr())
+        }
+    };
     if ret == 0 {
         Ok(())
     } else {
-        let err = std::io::Error::last_os_error();
-        Err(SystemdError::CommandFailed(format!(
-            "swapoff {} failed: {}",
-            device, err
-        )))
+        Err(std::io::Error::last_os_error())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_a_unit_takes_only_its_own_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = dir.path().join("dev-zram1.swap");
+        let generated = dir.path().join("generator");
+        fs::create_dir(&generated).unwrap();
+        let other = generated.join("dev-zram1.swap");
+        for file in [&unit, &other] {
+            fs::write(file, "[Swap]\n").unwrap();
+        }
+        let link = |wants: &str| dir.path().join(wants).join("dev-zram1.swap");
+        for wants in WANTS_DIRS {
+            fs::create_dir(dir.path().join(wants)).unwrap();
+            relative_symlink(&unit, link(wants)).unwrap();
+        }
+
+        // A same-named unit elsewhere goes alone: the links are not its own.
+        remove_unit_files(dir.path(), &other);
+        assert!(fs::symlink_metadata(&other).is_err());
+        assert!(unit.exists() && WANTS_DIRS.iter().all(|w| link(w).exists()));
+
+        remove_unit_files(dir.path(), &unit);
+        assert!(fs::symlink_metadata(&unit).is_err());
+        for wants in WANTS_DIRS {
+            assert!(fs::symlink_metadata(link(wants)).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "needs root: without CAP_SYS_ADMIN swapon(2) answers EPERM"]
+    fn probe_finds_a_free_area_and_activates_nothing() {
+        let before = crate::meminfo::active_swaps();
+        assert!(swap_area_free());
+        let after = crate::meminfo::active_swaps();
+        assert_eq!(
+            before.iter().map(|s| &s.name).collect::<Vec<_>>(),
+            after.iter().map(|s| &s.name).collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn swapoff_rejects_nul_byte_in_path() {

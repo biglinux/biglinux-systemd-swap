@@ -64,17 +64,10 @@ pub const ZRAM_WRITEBACK_SIZE: &str = "50%";
 // There is no separate constant: the path follows `swapfile_path` so that
 // moving the swap files moves these with them.
 // Pool RAM usage, as a percentage of `zram_mem_limit`, above which a pass may
-// run. Below a fifth of its own budget the pool is not what is making RAM
-// scarce, and the pass would only trade free disk and a future page fault for
-// memory nothing is asking for.
-//
-// The percentage used to be of MemTotal, which with a 50% ceiling made the
-// shipped 25 mean half the budget. The reference host sat at 12.3% of MemTotal
-// for an entire session and the pass never ran once -- `bd_stat` read `0 0 0`
-// on every device although each had a 3965 MB store attached at boot -- while
-// 62.8% of the stored pages had gone unread for over 24 hours. Against the
-// budget the same host reads 24.6% and the pass runs.
-pub const ZRAM_WRITEBACK_THRESHOLD: u8 = 20;
+// run: only when the pool nears its budget. A program whose pages went to the
+// store comes back about 14 times slower than from zram even on NVMe (1 GB:
+// 24 s against 1.7 s), so pages stay in RAM while the pool still has room.
+pub const ZRAM_WRITEBACK_THRESHOLD: u8 = 80;
 // Seconds a page must go untouched to qualify. Anonymous memory idle for an
 // hour is cold by any measure, and the kernel tracks the age itself.
 pub const ZRAM_WRITEBACK_IDLE: u64 = 3600;

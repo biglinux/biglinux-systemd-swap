@@ -6,18 +6,17 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 use clap::{Parser, Subcommand};
 
 use systemd_swap::autoconfig::{RecommendedConfig, SwapMode as AutoSwapMode, SystemCapabilities};
 use systemd_swap::config::{Config, WORK_DIR};
 use systemd_swap::defaults;
-use systemd_swap::helpers::{am_i_root, makedirs};
-use systemd_swap::meminfo::get_mem_stats;
+use systemd_swap::helpers::{am_i_root, makedirs, run_cmd_output};
+use systemd_swap::meminfo::MemInfo;
 use systemd_swap::swapfile::SwapFile;
 use systemd_swap::systemd::notify_ready;
-use systemd_swap::zswap::ZswapBackup;
+use systemd_swap::zswap::ZswapError;
 use systemd_swap::{error, info, request_shutdown, warn};
 
 #[derive(Parser)]
@@ -25,8 +24,6 @@ use systemd_swap::{error, info, request_shutdown, warn};
 #[command(about = "Dynamic swap management for zram, zswap, and swap files")]
 #[command(version)]
 struct Cli {
-    // caveman: global --dry-run. prints plan, no mutations.
-    // applies to start and downstream modprobe/fstab/sysfs writes.
     /// Show what would be done without mutating the system
     #[arg(long, global = true)]
     dry_run: bool,
@@ -43,6 +40,12 @@ enum Commands {
     Status,
     /// Show recommended configuration for this system
     Autoconfig,
+    /// Print each KEY set in swap.conf and its drop-ins as KEY=VALUE, resolved
+    /// as the daemon reads it (before auto mode fills in its own values)
+    Config {
+        #[arg(required = true)]
+        keys: Vec<String>,
+    },
 }
 
 /// Swap strategy based on filesystem detection
@@ -58,8 +61,7 @@ enum SwapMode {
 
 fn main() {
     let cli = Cli::parse();
-    // caveman: propagate dry-run to lib-level flag so deep call sites
-    // (zram sysfs writes, writeback) can short-circuit.
+    // The zram leaves read it as a second guard; see `is_dry_run`.
     systemd_swap::set_dry_run(cli.dry_run);
 
     let result = match cli.command {
@@ -72,6 +74,7 @@ fn main() {
         }
         Some(Commands::Status) => status(),
         Some(Commands::Autoconfig) => autoconfig(),
+        Some(Commands::Config { keys }) => print_config(&keys),
         None => {
             // No subcommand provided, show help
             use clap::CommandFactory;
@@ -120,11 +123,18 @@ fn start_zswap_monitor() {
 
         let mut last_wb_pages: u64 = 0;
         let mut last_pool_limit: u64 = 0;
+        // A pool that holds still would log the same line twice a minute.
+        let mut last_summary = String::new();
 
         loop {
             match zswap::get_status() {
                 Some(status) => {
-                    status.log_summary();
+                    if let Some(summary) = status.summary() {
+                        if summary != last_summary {
+                            info!("{}", summary);
+                            last_summary = summary;
+                        }
+                    }
 
                     // Warn if zswap shrinker is writing back pages rapidly
                     if status.written_back_pages > last_wb_pages + 1000 {
@@ -154,26 +164,6 @@ fn start_zswap_monitor() {
     });
 }
 
-/// Disable zswap when using zram
-/// According to kernel documentation, zswap and zram should not be used together
-/// as both perform compression in RAM and can cause:
-/// - Double compression (waste of CPU)
-/// - LRU inversion issues
-/// - Unpredictable memory pressure behavior
-fn disable_zswap_for_zram() {
-    use systemd_swap::zswap;
-
-    if zswap::is_available() && zswap::is_enabled() {
-        info!("Disabling zswap (recommended when using zram)");
-        let zswap_enabled = "/sys/module/zswap/parameters/enabled";
-        if let Err(e) = std::fs::write(zswap_enabled, "0") {
-            warn!("Failed to disable zswap: {}", e);
-        } else {
-            info!("Zswap disabled successfully");
-        }
-    }
-}
-
 /// Configure MGLRU anti-thrashing protection
 /// Sets min_ttl_ms which protects the working set from premature eviction
 fn configure_mglru(config: &Config) {
@@ -185,10 +175,7 @@ fn configure_mglru(config: &Config) {
     }
 
     // Auto mode has injected the recommended value by now.
-    let min_ttl_ms: u32 = config
-        .get_opt("mglru_min_ttl_ms")
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(defaults::MGLRU_MIN_TTL_MS);
+    let min_ttl_ms = config.get_or("mglru_min_ttl_ms", defaults::MGLRU_MIN_TTL_MS);
 
     if min_ttl_ms == 0 {
         return;
@@ -204,8 +191,8 @@ fn configure_mglru(config: &Config) {
     }
 }
 
-/// caveman: dry-run plan. mirrors start() resolution path but never touches
-/// /sys, /proc, modprobe, swapon, fstab, or systemd. read-only detection only.
+/// The plan `start` would follow, from read-only detection: resolves the mode
+/// as `start` does and writes nothing.
 fn dry_run_plan() -> Result<(), Box<dyn std::error::Error>> {
     println!("[dry-run] no system state will be modified");
 
@@ -228,8 +215,8 @@ fn dry_run_plan() -> Result<(), Box<dyn std::error::Error>> {
 
     match effective_mode {
         SwapMode::ZramSwapfc => {
-            println!("[dry-run] would: disable zswap (zram+zswap conflict)");
             println!("[dry-run] would: add zram devices via sysfs hot_add");
+            println!("[dry-run] would: disable zswap once zram is up, or use zswap with the swap files if zram cannot start");
             println!(
                 "[dry-run] would: create initial swap file under {}",
                 config
@@ -342,10 +329,15 @@ fn run_zram_swapfc(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
     // Desktop-optimized mode: zram pool for speed + swapfc for overflow
     // zram is faster than zswap because it's a dedicated block device
 
-    // Disable zswap when using zram (per kernel documentation)
-    disable_zswap_for_zram();
+    let Some(zram) = spawn_zram_pool(config) else {
+        // The swap files alone would hold pages uncompressed; zswap in front of
+        // them gives the compression zram would have.
+        warn!("zram unavailable, using zswap in front of the swap files instead");
+        return run_zswap_swapfc(config);
+    };
 
-    let zram = spawn_zram_pool(config);
+    // Disable zswap when using zram (per kernel documentation)
+    systemd_swap::zswap::disable_for_zram();
 
     // Create swapfc for overflow (lower priority) - non-critical
     info!("Setting up swapfc as secondary swap for overflow...");
@@ -364,17 +356,12 @@ fn run_zram_swapfc(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Err(e) => {
-            if zram.is_some() {
-                warn!("Swapfile setup failed, continuing with zram only: {}", e);
-                notify_ready();
-                idle_until_shutdown();
-            } else {
-                error!("Both zram and swapfile failed");
-                return Err(e.into());
-            }
+            warn!("Swapfile setup failed, continuing with zram only: {}", e);
+            notify_ready();
+            idle_until_shutdown();
         }
     }
-    join_zram_monitor(zram);
+    join_zram_monitor(Some(zram));
     Ok(())
 }
 
@@ -417,17 +404,18 @@ fn run_zswap_swapfc(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
         Ok(mut swapfc) => {
             swapfc.enable_zswap_mode();
             info!("Creating initial swap file for zswap backing...");
-            swapfc.create_initial_swap()?;
+            if let Err(e) = swapfc.create_initial_swap() {
+                warn!(
+                    "Initial swapfile creation failed: {} (will retry on demand)",
+                    e
+                );
+            }
 
             // Now configure zswap (after swap is available) - non-critical
             match systemd_swap::zswap::start(config) {
-                Ok(backup) => {
-                    let zswap_backup = Some(backup);
-                    save_zswap_backup(&zswap_backup)?;
-                }
-                Err(e) => {
-                    warn!("Zswap setup failed, continuing with swapfile only: {}", e);
-                }
+                Ok(()) => {}
+                Err(e @ ZswapError::Backup(_)) => return Err(e.into()),
+                Err(e) => warn!("Zswap setup failed, continuing with swapfile only: {}", e),
             }
 
             start_zswap_monitor();
@@ -443,7 +431,7 @@ fn run_zswap_swapfc(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
 
 /// ZramOnly: zram pool only, no swap files
 fn run_zram_only(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
-    disable_zswap_for_zram();
+    systemd_swap::zswap::disable_for_zram();
 
     match systemd_swap::zram::ZramPool::new(config) {
         Ok(mut pool) => {
@@ -497,10 +485,8 @@ fn run_manual(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
 
     if config.get_bool("zswap_enabled") {
         match systemd_swap::zswap::start(config) {
-            Ok(backup) => {
-                let zswap_backup = Some(backup);
-                save_zswap_backup(&zswap_backup)?;
-            }
+            Ok(()) => {}
+            Err(e @ ZswapError::Backup(_)) => return Err(e.into()),
             Err(e) => error!("Zswap: {}", e),
         }
     }
@@ -508,7 +494,7 @@ fn run_manual(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
     let mut zram = None;
     if config.get_bool("zram_enabled") {
         if !config.get_bool("zswap_enabled") {
-            disable_zswap_for_zram();
+            systemd_swap::zswap::disable_for_zram();
         }
         // The same pool as every other zram mode: one legacy device sized
         // straight from zram_size had no RAM bound on its slots, the setup that
@@ -535,20 +521,6 @@ fn run_manual(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
     Ok(swapfc?)
 }
 
-/// Save zswap backup for later restoration
-fn save_zswap_backup(backup: &Option<ZswapBackup>) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(ref backup) = backup {
-        let backup_path = format!("{}/zswap_backup", WORK_DIR);
-        makedirs(&backup_path)?;
-        for (path, value) in &backup.parameters {
-            let filename = Path::new(path).file_name().unwrap_or_default();
-            let save_path = format!("{}/{}", backup_path, filename.to_string_lossy());
-            fs::write(&save_path, format!("{}={}", path, value))?;
-        }
-    }
-    Ok(())
-}
-
 /// Undo what a previous instance left in the work directory, before this one
 /// sets up.
 ///
@@ -561,24 +533,7 @@ fn save_zswap_backup(backup: &Option<ZswapBackup>) -> Result<(), Box<dyn std::er
 /// devices and swap files, and at shutdown systemd deactivates the `.swap`
 /// units itself.
 fn clear_previous_instance() {
-    // The previous instance's zswap settings go back to what it found, so this
-    // instance backs up the originals rather than its predecessor's values.
-    let backup_path = format!("{}/zswap_backup", WORK_DIR);
-    if Path::new(&backup_path).is_dir() {
-        info!("Zswap: restore configuration: start");
-        if let Ok(entries) = fs::read_dir(&backup_path) {
-            for entry in entries.flatten() {
-                if let Ok(content) = fs::read_to_string(entry.path()) {
-                    if let Some((path, value)) = content.split_once('=') {
-                        if let Err(e) = fs::write(path, value) {
-                            warn!("Failed to restore {}: {}", path, e);
-                        }
-                    }
-                }
-            }
-        }
-        info!("Zswap: restore configuration: complete");
-    }
+    systemd_swap::zswap::restore_backup();
 
     info!("Removing working directory...");
     let _ = fs::remove_dir_all(WORK_DIR);
@@ -602,38 +557,32 @@ fn format_size(bytes: u64) -> String {
 
 /// Show swap status
 fn status() -> Result<(), Box<dyn std::error::Error>> {
-    let swap_stats = get_mem_stats(&["SwapTotal", "SwapFree"])?;
-    let swap_total = swap_stats["SwapTotal"];
-    let swap_free = swap_stats["SwapFree"];
-    let kernel_swap_used = swap_total.saturating_sub(swap_free);
-
-    // Collect zswap usage once (used in both Zswap and Swap sections)
-    let swap_usage = systemd_swap::meminfo::get_effective_swap_usage().ok();
+    let mem = MemInfo::read()?;
+    let swap_total = mem.swap_total;
+    let kernel_swap_used = swap_total.saturating_sub(mem.swap_free);
 
     // --- Zswap ---
     if let Some(zswap) = systemd_swap::zswap::get_status() {
         if zswap.enabled {
             println!("Zswap ({}):", zswap.compressor);
             println!("  Pool limit:    {}% of RAM", zswap.max_pool_percent);
-            if let Some(ref usage) = swap_usage {
-                if usage.zswap_active {
-                    let original = usage.zswapped_original_bytes;
-                    let compressed = usage.zswap_pool_bytes;
-                    let ratio = if compressed > 0 {
-                        original as f64 / compressed as f64
-                    } else {
-                        0.0
-                    };
-                    println!(
-                        "  Stored data:   {} → {} compressed ({:.1}x ratio)",
-                        format_size(original),
-                        format_size(compressed),
-                        ratio
-                    );
-                    println!("  Pool fill:     {}%", usage.zswap_pool_percent);
+            if mem.zswap_active() {
+                let original = mem.zswapped_bytes;
+                let compressed = mem.zswap_pool_bytes;
+                let ratio = if compressed > 0 {
+                    original as f64 / compressed as f64
                 } else {
-                    println!("  Pool:          empty");
-                }
+                    0.0
+                };
+                println!(
+                    "  Stored data:   {} → {} compressed ({:.1}x ratio)",
+                    format_size(original),
+                    format_size(compressed),
+                    ratio
+                );
+                println!("  Pool fill:     {}%", mem.zswap_pool_percent());
+            } else {
+                println!("  Pool:          empty");
             }
         }
     }
@@ -660,34 +609,11 @@ fn status() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Parse swapon for individual file details (needed early for du calculation)
-    struct SwapEntry {
-        name: String,
-        size: u64,
-        used: u64,
-    }
-
-    let mut files: Vec<SwapEntry> = Vec::new();
-
-    if let Ok(output) = Command::new("swapon")
-        .args(["--raw", "--noheadings", "--bytes"])
-        .stdout(Stdio::piped())
-        .output()
-    {
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.len() >= 4 {
-                let name = fields[0];
-                if name.contains("swapfile") {
-                    files.push(SwapEntry {
-                        name: name.to_string(),
-                        size: fields[2].parse().unwrap_or(0),
-                        used: fields[3].parse().unwrap_or(0),
-                    });
-                }
-            }
-        }
-    }
+    // Individual file details (needed early for du calculation)
+    let files: Vec<_> = systemd_swap::meminfo::active_swaps()
+        .into_iter()
+        .filter(|swap| swap.name.to_string_lossy().contains("swapfile"))
+        .collect();
 
     // Actual disk usage (sparse/NOCOW files: real blocks, not apparent size)
     let disk_used = if !files.is_empty() {
@@ -695,18 +621,9 @@ fn status() -> Result<(), Box<dyn std::error::Error>> {
             .ok()
             .and_then(|c| c.get("swapfile_path").ok().map(|s| s.to_string()))
             .unwrap_or_else(|| defaults::SWAPFILE_PATH.to_string());
-        Command::new("du")
-            .args(["-s", "--block-size=1", &swapfile_path])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
+        run_cmd_output(&["du", "-s", "--block-size=1", &swapfile_path])
             .ok()
-            .and_then(|out| {
-                String::from_utf8_lossy(&out.stdout)
-                    .split_whitespace()
-                    .next()
-                    .and_then(|s| s.parse::<u64>().ok())
-            })
+            .and_then(|out| out.split_whitespace().next()?.parse::<u64>().ok())
     } else {
         None
     };
@@ -717,11 +634,7 @@ fn status() -> Result<(), Box<dyn std::error::Error>> {
         println!("  Total:         {}", format_size(swap_total));
 
         // Used = In zswap + Disk usage (when zswap active), else kernel metric
-        let zswap_stored = swap_usage
-            .as_ref()
-            .filter(|u| u.zswap_active)
-            .map(|u| u.zswapped_original_bytes)
-            .unwrap_or(0);
+        let zswap_stored = mem.zswapped_bytes;
         let du_bytes = disk_used.unwrap_or(0);
         let swap_used = if zswap_stored > 0 {
             zswap_stored + du_bytes
@@ -733,21 +646,19 @@ fn status() -> Result<(), Box<dyn std::error::Error>> {
         println!("  Used:          {} ({:.0}%)", format_size(swap_used), pct);
 
         // Breakdown: In zswap + On disk
-        if let Some(ref usage) = swap_usage {
-            if usage.zswap_active && swap_used > 0 {
-                println!(
-                    "  In zswap:      {} (compressed to {} in RAM)",
-                    format_size(usage.zswapped_original_bytes),
-                    format_size(usage.zswap_pool_bytes)
-                );
-            }
+        if mem.zswap_active() && swap_used > 0 {
+            println!(
+                "  In zswap:      {} (compressed to {} in RAM)",
+                format_size(mem.zswapped_bytes),
+                format_size(mem.zswap_pool_bytes)
+            );
         }
         if du_bytes > 0 && swap_used > 0 {
             println!("  Disk allocated: {}", format_size(du_bytes));
         }
 
         if !files.is_empty() {
-            let file_total: u64 = files.iter().map(|f| f.size).sum();
+            let file_total: u64 = files.iter().map(|f| f.size_bytes).sum();
             println!(
                 "\n  Swap files:    {} ({} capacity)",
                 files.len(),
@@ -761,9 +672,9 @@ fn status() -> Result<(), Box<dyn std::error::Error>> {
             for f in &files {
                 println!(
                     "  {:<24} {:>12} {:>12}",
-                    f.name,
-                    format_size(f.size),
-                    format_size(f.used)
+                    f.name.to_string_lossy(),
+                    format_size(f.size_bytes),
+                    format_size(f.used_bytes)
                 );
             }
         }
@@ -771,6 +682,22 @@ fn status() -> Result<(), Box<dyn std::error::Error>> {
         println!("  none");
     }
 
+    Ok(())
+}
+
+/// The one reader of swap.conf: pre-systemd-swap asks this rather than
+/// parsing the files itself. An unset key prints nothing.
+fn print_config(keys: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let config = Config::load()?;
+    for key in keys {
+        if let Some(value) = config.get_opt(key) {
+            // One key=value per line: a line break would add a key of its own.
+            if value.contains(['\n', '\r']) {
+                return Err(format!("{key} holds a line break").into());
+            }
+            println!("{}={}", key, value);
+        }
+    }
     Ok(())
 }
 

@@ -32,6 +32,14 @@ fn strips_full_line_comments() {
 }
 
 #[test]
+fn spaces_around_equals_are_ignored() {
+    let f = write_conf("zram_size = 200%\n\tzram_alg\t=lz4 # fast\n");
+    let cfg = Config::from_file_for_tests(f.path()).unwrap();
+    assert_eq!(cfg.get("zram_size").unwrap(), "200%");
+    assert_eq!(cfg.get("zram_alg").unwrap(), "lz4");
+}
+
+#[test]
 fn strips_inline_comments() {
     let f = write_conf("zram_alg=zstd  # use zstd compressor\nzram_size=150%\n");
     let cfg = Config::from_file_for_tests(f.path()).unwrap();
