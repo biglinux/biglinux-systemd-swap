@@ -131,7 +131,7 @@ pub fn activate_swap(
     let swapped_on = match run_cmd_output(&argv) {
         Ok(_) => true,
         // systemd-run can fail on its own after its swapon took the last area.
-        Err(e) if !swap_area_free() && !is_active_swap(what) => {
+        Err(e) if !swap_area_free() && listed_inactive(what) => {
             warn!("swapon {} failed ({}): no swap area left", what, e);
             remove_swap_unit(&Path::new(RUN_SYSD).join("system").join(unit_name));
             return Err(SystemdError::NoSwapArea);
@@ -293,11 +293,11 @@ pub fn swap_area_free() -> bool {
     !full
 }
 
-/// Whether /proc/swaps lists `what`.
-fn is_active_swap(what: &str) -> bool {
-    crate::meminfo::active_swaps()
-        .iter()
-        .any(|swap| swap.name == Path::new(what))
+/// Whether /proc/swaps was read and does not list `what`: a list that could
+/// not be read proves nothing, and the caller would drop a live swap.
+fn listed_inactive(what: &str) -> bool {
+    crate::meminfo::read_active_swaps()
+        .is_ok_and(|swaps| !swaps.iter().any(|swap| swap.name == Path::new(what)))
 }
 
 /// Disable a swap device using the swapoff(2) syscall directly
