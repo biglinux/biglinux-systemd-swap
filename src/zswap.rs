@@ -87,16 +87,16 @@ pub fn start(config: &Config) -> Result<()> {
     info!("Zswap: backup current configuration: start");
     let backup = backup_dir();
     fs::create_dir_all(&backup).map_err(ZswapError::Backup)?;
-    for entry in fs::read_dir(ZSWAP_PARAMS)?.flatten() {
+    for entry in fs::read_dir(ZSWAP_PARAMS).map_err(ZswapError::Backup)? {
+        let entry = entry.map_err(ZswapError::Backup)?;
         let path = entry.path();
         if path.is_file() {
-            if let Ok(content) = read_file(&path) {
-                fs::write(
-                    backup.join(entry.file_name()),
-                    format!("{}={}", path.display(), content),
-                )
-                .map_err(ZswapError::Backup)?;
-            }
+            let content = fs::read_to_string(&path).map_err(ZswapError::Backup)?;
+            fs::write(
+                backup.join(entry.file_name()),
+                format!("{}={}", path.display(), content),
+            )
+            .map_err(ZswapError::Backup)?;
         }
     }
     info!("Zswap: backup current configuration: complete");
