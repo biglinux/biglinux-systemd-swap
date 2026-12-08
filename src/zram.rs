@@ -464,7 +464,9 @@ impl ZramPoolConfig {
                     .or_else(|| config.get_opt("swapfile_path"))
                     .unwrap_or(defaults::SWAPFILE_PATH);
                 let path = PathBuf::from(raw.trim_end_matches('/'));
-                if crate::swapfile::validate_swapfile_path(&path) {
+                if crate::swapfile::configured_path_is_plain(raw)
+                    && crate::swapfile::validate_swapfile_path(&path)
+                {
                     path
                 } else {
                     warn!(

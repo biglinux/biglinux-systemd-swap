@@ -226,6 +226,13 @@ fn btrfs_keeps_unallocated(required: u64, unallocated: u64, free_estimated: u64)
         || unallocated.saturating_sub(from_unallocated) >= defaults::SWAPFILE_BTRFS_MIN_UNALLOCATED
 }
 
+/// Whether a configured `swapfile_path` is one pre-systemd-swap prepares as
+/// well: it refuses whitespace, and a line break would split its reading of the
+/// configuration. A symbolic link it names may resolve to any path.
+pub(crate) fn configured_path_is_plain(path: &str) -> bool {
+    !path.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 /// Reject paths that point at critical system directories or are not absolute.
 ///
 /// Accepts paths under `/`, `/var`, `/home`, `/swap`, `/mnt`, `/media`, `/tmp`,
@@ -268,6 +275,9 @@ impl SwapFileConfig {
             .get("swapfile_path")
             .unwrap_or(defaults::SWAPFILE_PATH)
             .to_string();
+        if !configured_path_is_plain(&path) {
+            return Err(SwapFileError::InvalidPath);
+        }
         let path = PathBuf::from(path.trim_end_matches('/'));
         if !validate_swapfile_path(&path) {
             return Err(SwapFileError::InvalidPath);
@@ -1720,6 +1730,19 @@ Overall:
                 p
             );
         }
+    }
+
+    #[test]
+    fn configured_path_rejects_whitespace_and_control() {
+        for p in [
+            "/swap file",
+            "/swap\nswapfile_path=/other",
+            "/swap\tx",
+            "/swap\u{7f}",
+        ] {
+            assert!(!configured_path_is_plain(p), "{p:?} should be rejected");
+        }
+        assert!(configured_path_is_plain("/swapfile"));
     }
 
     #[test]

@@ -80,8 +80,8 @@ if [[ "$swapfile_subvol_needed" == "1" ]]; then
         die "swapfile_path must be an absolute path, got: $swapfcpath"
     fi
 
-    if [[ "$swapfcpath" == *[[:space:]]* ]]; then
-        die "swapfile_path must not contain whitespace, got: $swapfcpath"
+    if [[ "$swapfcpath" == *[[:space:][:cntrl:]]* ]]; then
+        die "swapfile_path must not contain whitespace or control characters, got: $swapfcpath"
     fi
 
     # The path without its leading and trailing slashes, as the daemon reads it.

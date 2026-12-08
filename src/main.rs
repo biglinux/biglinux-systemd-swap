@@ -691,6 +691,10 @@ fn print_config(keys: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::load()?;
     for key in keys {
         if let Some(value) = config.get_opt(key) {
+            // One key=value per line: a line break would add a key of its own.
+            if value.contains(['\n', '\r']) {
+                return Err(format!("{key} holds a line break").into());
+            }
             println!("{}={}", key, value);
         }
     }
