@@ -34,6 +34,9 @@ DFL_T := $(DESTDIR)$(datadir)/systemd-swap/swap-default.conf
 CNF_T := $(DESTDIR)$(sysconfdir)/systemd/swap.conf
 MAN5_T := $(DESTDIR)$(mandir)/man5/swap.conf.5
 MAN8_T := $(DESTDIR)$(mandir)/man8/systemd-swap.8
+# Earlier versions installed this sysctl file; removing it keeps the next boot
+# from applying its settings.
+OLD_SYSCTL_T := $(DESTDIR)$(libdir)/sysctl.d/91-memory.conf
 
 .PHONY: build files install uninstall clean help
 
@@ -81,12 +84,14 @@ files: $(BIN_T) $(PRE_BIN_T) $(SVC_T) $(PRE_SVC_T) $(DFL_T) $(CNF_T) $(MAN5_T) $
 
 install: ## Install systemd-swap
 install: build files
+	rm -f $(OLD_SYSCTL_T)
 
 uninstall: ## Delete systemd-swap (stop systemd-swap first)
 uninstall:
 	! systemctl is-active --quiet systemd-swap.service
 	rm -v $(BIN_T) $(PRE_BIN_T) $(SVC_T) $(PRE_SVC_T) $(DFL_T) $(CNF_T) $(MAN5_T) $(MAN8_T)
 	rm -rv $(DESTDIR)$(datadir)/systemd-swap
+	rm -fv $(OLD_SYSCTL_T)
 
 clean: ## Remove generated files
 ifdef REPO
