@@ -716,7 +716,8 @@ impl ZramPool {
     /// The folder of the store backing the zram device at `sysfs_path`; None
     /// for no store or a partition. Taken from the configuration: a loop records
     /// its file relative to the mount namespace that set it up, which ends with
-    /// the daemon that did.
+    /// the daemon that did. A store adopted after its folder was moved in the
+    /// configuration is named by the new folder.
     fn store_of(&self, sysfs_path: &str) -> Option<&Path> {
         backing_dev_of(sysfs_path)
             .filter(|dev| dev.starts_with("/dev/loop"))

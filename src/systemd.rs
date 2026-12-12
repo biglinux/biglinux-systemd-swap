@@ -200,12 +200,24 @@ pub fn gen_swap_unit(
     let unit_path = format!("{}/system/{}", RUN_SYSD, unit_name);
 
     // Resolved, so a link to another file system names that one's mount; `%`
-    // starts a specifier in a unit file.
+    // starts a specifier in a unit file, and systemd splits and unquotes the
+    // list, so a folder it would misread gets no line.
     let mounts = match store.map(fs::canonicalize).transpose()? {
-        Some(store) => format!(
-            "RequiresMountsFor={}\n",
-            store.to_string_lossy().replace('%', "%%")
-        ),
+        Some(store) => {
+            let store = store.to_string_lossy();
+            if store
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\'))
+            {
+                warn!(
+                    "{} keeps no mount order: systemd would misread {}",
+                    what_str, store
+                );
+                String::new()
+            } else {
+                format!("RequiresMountsFor={}\n", store.replace('%', "%%"))
+            }
+        }
         None => String::new(),
     };
 
