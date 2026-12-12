@@ -1238,7 +1238,8 @@ impl SwapFile {
             .map_err(SwapFileError::from)
             .and_then(|_| {
                 let tag = format!("swapfile_{}", index);
-                gen_swap_unit(Path::new(&swapfile), None, None, &tag).map_err(SwapFileError::from)
+                gen_swap_unit(Path::new(&swapfile), None, None, None, &tag)
+                    .map_err(SwapFileError::from)
             });
         let unit_name = match unit_name {
             Ok(unit_name) => unit_name,

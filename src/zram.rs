@@ -1309,10 +1309,12 @@ impl ZramPool {
         // swap files sit below 0 and must stay behind every zram device.
         let priority =
             (self.config.priority - self.devices.len() as i32).max(self.config.priority.min(0));
+        let store = backing_dev_of(&sysfs_path).map(|_| self.config.writeback_path.as_path());
         let unit_name = gen_swap_unit(
             Path::new(&dev_path),
             Some(priority),
             Some("discard"),
+            store,
             "zram",
         )?;
 
