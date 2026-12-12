@@ -199,15 +199,15 @@ pub fn gen_swap_unit(
 
     let unit_path = format!("{}/system/{}", RUN_SYSD, unit_name);
 
-    // `%` starts a specifier in a unit file.
-    let mounts = store
-        .map(|store| {
-            format!(
-                "RequiresMountsFor={}\n",
-                store.to_string_lossy().replace('%', "%%")
-            )
-        })
-        .unwrap_or_default();
+    // Resolved, so a link to another file system names that one's mount; `%`
+    // starts a specifier in a unit file.
+    let mounts = match store.map(fs::canonicalize).transpose()? {
+        Some(store) => format!(
+            "RequiresMountsFor={}\n",
+            store.to_string_lossy().replace('%', "%%")
+        ),
+        None => String::new(),
+    };
 
     // Build unit content
     let mut content = format!(

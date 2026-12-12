@@ -612,6 +612,7 @@ impl ZramPool {
     /// Returns the number of devices adopted.
     fn adopt_existing_devices(&mut self) -> usize {
         let mut adopted: Vec<(i32, ZramDevice)> = Vec::new();
+        let mut rewritten = false;
         let swaps = crate::meminfo::active_swaps();
         // Scan /sys/block/zram* for active devices
         let Ok(entries) = std::fs::read_dir("/sys/block") else {
@@ -667,6 +668,25 @@ impl ZramPool {
             let expected_unit = dev_path.trim_start_matches('/').replace('/', "-") + ".swap";
             let unit_name = expected_unit;
 
+            // A unit an earlier version wrote lets shutdown unmount the store
+            // first: write it again, naming the store.
+            if let Some(store) = self.store_of(&sysfs_path) {
+                let unit =
+                    read_file(format!("/run/systemd/system/{unit_name}")).unwrap_or_default();
+                if !unit.contains("\nRequiresMountsFor=") && !crate::is_dry_run() {
+                    match gen_swap_unit(
+                        Path::new(&dev_path),
+                        Some(priority),
+                        Some("discard"),
+                        Some(store),
+                        "zram",
+                    ) {
+                        Ok(_) => rewritten = true,
+                        Err(e) => warn!("ZramPool: could not rewrite {}: {}", unit_name, e),
+                    }
+                }
+            }
+
             let device = ZramDevice {
                 id,
                 disksize,
@@ -683,11 +703,24 @@ impl ZramPool {
             );
             adopted.push((priority, device));
         }
+        if rewritten {
+            let _ = systemctl(SystemctlAction::DaemonReload, "");
+        }
         adopted.sort_by_key(|(priority, _)| std::cmp::Reverse(*priority));
         let count = adopted.len();
         self.devices
             .extend(adopted.into_iter().map(|(_, device)| device));
         count
+    }
+
+    /// The folder of the store backing the zram device at `sysfs_path`; None
+    /// for no store or a partition. Taken from the configuration: a loop records
+    /// its file relative to the mount namespace that set it up, which ends with
+    /// the daemon that did.
+    fn store_of(&self, sysfs_path: &str) -> Option<&Path> {
+        backing_dev_of(sysfs_path)
+            .filter(|dev| dev.starts_with("/dev/loop"))
+            .map(|_| self.config.writeback_path.as_path())
     }
 
     /// RAM the whole pool may hold, in bytes. 0 means the operator asked for no
@@ -1309,7 +1342,7 @@ impl ZramPool {
         // swap files sit below 0 and must stay behind every zram device.
         let priority =
             (self.config.priority - self.devices.len() as i32).max(self.config.priority.min(0));
-        let store = backing_dev_of(&sysfs_path).map(|_| self.config.writeback_path.as_path());
+        let store = self.store_of(&sysfs_path);
         let unit_name = gen_swap_unit(
             Path::new(&dev_path),
             Some(priority),
