@@ -703,8 +703,14 @@ impl ZramPool {
             );
             adopted.push((priority, device));
         }
+        // A failed reload leaves the units on disk for the next one systemd runs.
         if rewritten {
-            let _ = systemctl(SystemctlAction::DaemonReload, "");
+            if let Err(e) = systemctl(SystemctlAction::DaemonReload, "") {
+                warn!(
+                    "ZramPool: rewritten swap units wait for a daemon-reload: {}",
+                    e
+                );
+            }
         }
         adopted.sort_by_key(|(priority, _)| std::cmp::Reverse(*priority));
         let count = adopted.len();
