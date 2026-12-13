@@ -5,9 +5,10 @@
 //! also evaluated at parse time.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use glob::glob;
 use thiserror::Error;
@@ -57,54 +58,42 @@ impl Config {
             crate::meminfo::get_ram_size().unwrap_or(0).to_string(),
         );
 
-        // Load default config
-        if Path::new(DEF_CONFIG).exists() {
-            if let Ok(cfg) = Self::parse_config(DEF_CONFIG, &system_vars) {
-                values.extend(cfg);
-            }
-        }
-
-        // Load /etc/systemd/swap.conf
-        if Path::new(ETC_CONFIG).exists() {
-            match Self::parse_config(ETC_CONFIG, &system_vars) {
+        // The vendor defaults, swap.conf, then the drop-ins: later wins.
+        let files = [DEF_CONFIG, ETC_CONFIG]
+            .into_iter()
+            .map(PathBuf::from)
+            .filter(|path| path.exists())
+            .chain(Self::fragments(&[VEN_SYSD, RUN_SYSD, ETC_SYSD]));
+        for path in files {
+            debug!("Load: {}", path.display());
+            match Self::parse_config(&path, &system_vars) {
                 Ok(cfg) => values.extend(cfg),
-                Err(e) => warn!("Could not load {}: {}", ETC_CONFIG, e),
-            }
-        }
-
-        // Load conf.d fragments (etc > run > lib for same basename)
-        let mut config_files: HashMap<String, String> = HashMap::new();
-        for base_path in [VEN_SYSD, RUN_SYSD, ETC_SYSD] {
-            let pattern = format!("{}/swap.conf.d/*.conf", base_path);
-            if let Ok(entries) = glob(&pattern) {
-                for entry in entries.flatten() {
-                    if entry.is_file() {
-                        if let Some(basename) = entry.file_name() {
-                            if let Some(path_str) = entry.to_str() {
-                                debug!("Found {}", path_str);
-                                config_files.insert(
-                                    basename.to_string_lossy().to_string(),
-                                    path_str.to_string(),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Sort by basename and load in order
-        let mut sorted_files: Vec<_> = config_files.into_iter().collect();
-        sorted_files.sort_by(|a, b| a.0.cmp(&b.0));
-
-        for (_, path) in sorted_files {
-            info!("Load: {}", path);
-            if let Ok(cfg) = Self::parse_config(&path, &system_vars) {
-                values.extend(cfg);
+                Err(e) => warn!("Could not load {}: {}", path.display(), e),
             }
         }
 
         Ok(Self { values })
+    }
+
+    /// The `swap.conf.d/*.conf` fragments of `dirs`, in load order: sorted by
+    /// name, a fragment in a later directory replacing a same-named one in an
+    /// earlier one. A symlink to /dev/null is kept, so it masks the fragment
+    /// it replaces, as swap.conf(5) says.
+    fn fragments(dirs: &[&str]) -> Vec<PathBuf> {
+        let mut by_name: BTreeMap<OsString, PathBuf> = BTreeMap::new();
+        for dir in dirs {
+            let Ok(entries) = glob(&format!("{}/swap.conf.d/*.conf", dir)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let masked = fs::canonicalize(&entry).is_ok_and(|to| to == Path::new("/dev/null"));
+                if let Some(name) = entry.file_name().filter(|_| entry.is_file() || masked) {
+                    debug!("Found {}", entry.display());
+                    by_name.insert(name.to_os_string(), entry);
+                }
+            }
+        }
+        by_name.into_values().collect()
     }
 
     /// Helper: set a config key only if the user hasn't explicitly set it
@@ -161,7 +150,7 @@ impl Config {
                     .unwrap_or(value)
                     .trim();
                 let expanded = Self::expand_value(value, extra_vars);
-                config.insert(key.to_string(), expanded);
+                config.insert(key.trim().to_string(), expanded);
             }
         }
 
@@ -256,15 +245,24 @@ impl Config {
             .ok_or_else(|| ConfigError::MissingKey(key.to_string()))
     }
 
-    /// Get value as specific type
-    pub fn get_as<T: std::str::FromStr>(&self, key: &str) -> Result<T>
+    /// `key` parsed as `T`, or `default` when the key is unset or its value does
+    /// not parse. A value that does not parse is logged with the default kept,
+    /// so a typo in swap.conf never passes silently.
+    pub fn get_or<T>(&self, key: &str, default: T) -> T
     where
+        T: std::str::FromStr + std::fmt::Display,
         T::Err: std::fmt::Display,
     {
-        let value = self.get(key)?;
-        value
-            .parse()
-            .map_err(|e: T::Err| ConfigError::ParseError(key.to_string(), e.to_string()))
+        let Some(raw) = self.get_opt(key) else {
+            return default;
+        };
+        raw.trim().parse().unwrap_or_else(|e| {
+            warn!(
+                "Config: {}={:?} is invalid ({}); using {}",
+                key, raw, e, default
+            );
+            default
+        })
     }
 
     /// Get boolean value (yes/y/1/true = true)
@@ -322,6 +320,36 @@ mod tests {
             }
         }
         Config { values }
+    }
+
+    // ── fragments ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn fragments_by_name_later_dir_wins_dev_null_masks() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = |name: &str| {
+            let d = root.path().join(name);
+            fs::create_dir_all(d.join("swap.conf.d")).unwrap();
+            d.to_str().unwrap().to_string()
+        };
+        let (lib, etc) = (dir("lib"), dir("etc"));
+        for (base, name) in [
+            (&lib, "b.conf"),
+            (&lib, "a.conf"),
+            (&etc, "b.conf"),
+            (&lib, "c.conf"),
+        ] {
+            fs::write(format!("{base}/swap.conf.d/{name}"), "").unwrap();
+        }
+        std::os::unix::fs::symlink("/dev/null", format!("{etc}/swap.conf.d/c.conf")).unwrap();
+        fs::create_dir(format!("{etc}/swap.conf.d/d.conf")).unwrap();
+
+        let found = Config::fragments(&[&lib, &etc]);
+        let want: Vec<PathBuf> = [(&lib, "a.conf"), (&etc, "b.conf"), (&etc, "c.conf")]
+            .iter()
+            .map(|(base, name)| PathBuf::from(format!("{base}/swap.conf.d/{name}")))
+            .collect();
+        assert_eq!(found, want);
     }
 
     // ── evaluate_simple_arithmetic ────────────────────────────────────────────
@@ -395,7 +423,7 @@ mod tests {
         assert!(!cfg.get_bool("nonexistent"));
     }
 
-    // ── Config::get / get_opt / get_as ───────────────────────────────────────
+    // ── Config::get / get_opt / get_or ───────────────────────────────────────
 
     #[test]
     fn get_existing_key() {
@@ -422,14 +450,12 @@ mod tests {
     }
 
     #[test]
-    fn get_as_integer() {
-        let cfg = config_from_str("count=7");
-        assert_eq!(cfg.get_as::<u32>("count").unwrap(), 7u32);
-    }
-
-    #[test]
-    fn get_as_parse_error() {
-        let cfg = config_from_str("count=notanint");
-        assert!(cfg.get_as::<u32>("count").is_err());
+    fn get_or_parses_or_keeps_default() {
+        let cfg = config_from_str("count=7\nbad=notanint\nbig=300\nempty=");
+        assert_eq!(cfg.get_or::<u32>("count", 1), 7);
+        assert_eq!(cfg.get_or::<u32>("bad", 1), 1);
+        assert_eq!(cfg.get_or::<u8>("big", 85), 85);
+        assert_eq!(cfg.get_or::<u32>("empty", 1), 1);
+        assert_eq!(cfg.get_or::<u32>("missing", 1), 1);
     }
 }

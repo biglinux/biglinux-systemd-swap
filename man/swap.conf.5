@@ -30,6 +30,7 @@ It is recommended to prefix all filenames in those subdirectories with a two-dig
 To disable a configuration file supplied by the vendor, the recommended way is to place a symlink to /dev/null in the configuration directory in /etc/, with the same filename as the vendor configuration file.
 .SH OPTIONS
 .PP
+Each line is key=value; spaces around the = are ignored.
 Sizes accept the suffixes K, M, G and T, or a percentage of RAM where noted.
 In auto mode the daemon injects the values marked "auto" in
 /usr/share/systemd-swap/swap-default.conf; any value set in a configuration
@@ -41,7 +42,9 @@ file takes precedence.
 or xfs with at least as much free space as RAM, and zram alone otherwise
 (live systems included).
 .B zram+swapfile
-uses a zram pool as primary swap and swap files for overflow.
+uses a zram pool as primary swap and swap files for overflow; when zram cannot
+start, the swap files run behind zswap as in
+.BR zswap+swapfile .
 .B zswap+swapfile
 uses zswap in front of swap files.
 .B zram
@@ -104,7 +107,9 @@ the service unit's ReadWritePaths=.
 .IP zram_writeback_threshold=
 Only write back while the pool holds more than this percentage of
 .B zram_mem_limit
-(default 20).
+(default 80). No store is created when
+.B zram_writeback_path
+is on a rotational disk.
 .IP zram_writeback_idle=
 Seconds a page must go untouched to qualify (default 3600).
 .IP zram_writeback_interval=
@@ -134,7 +139,11 @@ symbolic link or a directory holding files; a deeper path is only created. The
 service writes only to /swapfile: another path needs a drop-in that adds it to
 .BR ReadWritePaths= .
 .IP swapfile_chunk_size=
-Size of each file (default 512M).
+Smallest file (default 512M). On btrfs, a file added because the files fill
+up is half the size of what they already hold, so a long pressure episode uses
+few of the kernel's swap areas. The kernel keeps at most 32 swap areas minus
+the types its configuration reserves (24 on common distribution kernels),
+shared with the zram devices; while all are in use no device or file is added.
 .IP swapfile_max_count=
 Most files at once, capped at 28 (default 28).
 .IP swapfile_min_count=

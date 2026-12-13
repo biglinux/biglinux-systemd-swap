@@ -56,6 +56,9 @@ Each zram device uses:
 - **Reserve**: expansion commits 65% of that ceiling. When churn eats into the
   rest — compressible pages leaving free slots behind without the RAM to back
   them — incompressible pages are written to the writeback store on disk
+- **Writeback**: idle pages go to the store only once the pool holds 80% of
+  its budget, and a pool on a rotational disk gets no store at all: a page read
+  back from it is one random disk read
 - **Priority**: 32767 for the first device, one less for each later one
   (kernel uses zram before disk swap)
 
@@ -74,7 +77,8 @@ lines, left the swap files at 0 bytes, and hung with no OOM kill.
 
 ### Swap Files (Overflow)
 
-In `zram+swapfile` mode, swap files provide emergency overflow:
+In `zram+swapfile` mode, swap files provide emergency overflow (when zram
+cannot start, they run behind zswap instead, as in `zswap+swapfile`):
 
 - **Size**: 512MB each, created on demand; a headroom file on btrfs is sized
   to bring total free swap back to twice the trigger level
@@ -112,7 +116,7 @@ are recommendations for zram/zswap. Configure them via
 | `vm.vfs_cache_pressure` | 75 | Balance between VFS cache retention and anonymous page reclaim |
 | `vm.dirty_ratio` | 10 | Max dirty pages before blocking writes (reduces memory pressure) |
 | `vm.dirty_background_ratio` | 3 | Start background writeback early |
-| `vm.page-cluster` | 0 (zram) / 2 (zswap) | Pages read per swap-in. 0 = page-at-a-time (optimal for zram) |
+| `vm.page-cluster` | kernel default (3) | Pages read ahead per swap-in. zram never reads ahead whatever the value; on the swap files the readahead brought a program back 2.5 times faster from a hard disk |
 
 ### Memory Compaction
 

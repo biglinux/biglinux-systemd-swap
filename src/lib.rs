@@ -62,8 +62,8 @@ pub fn request_shutdown() {
     }
 }
 
-// caveman: --dry-run flag. when true, refuse any system-mutating call
-// (modprobe, fstab append, swapon/off, sysfs write). plan-only mode.
+/// Set by --dry-run. `start --dry-run` never enters the mutating paths; a few
+/// zram leaves (writeback, `mem_limit` writes, the orphan sweep) also check it.
 static DRY_RUN: AtomicBool = AtomicBool::new(false);
 
 /// Return true if --dry-run was set on the CLI.

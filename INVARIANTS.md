@@ -13,15 +13,18 @@ not look for one.
 
 ## H1 — Memory safety
 
-### H1.1 — `#![deny(unsafe_code)]` in `lib.rs`; the only `unsafe` is `libc::swapoff`
+### H1.1 — `#![deny(unsafe_code)]` in `lib.rs`; the only `unsafe` is the swap syscalls
 
 - Rule: `src/lib.rs` carries `#![deny(unsafe_code)]`. The single `unsafe`
-  block is in `src/systemd.rs` invoking `libc::swapoff` with a local
-  `#[allow(unsafe_code)]` and a `SAFETY:` comment justifying the pointer
-  validity of the `CString`.
+  block is `src/systemd.rs::swap_syscall`, invoking `libc::swapoff` or
+  `libc::swapon` with a local `#[allow(unsafe_code)]` and a `SAFETY:` comment
+  justifying the pointer validity of the `CStr`.
 - Rule: every caller that needs to disable a swap device goes through
-  `systemd::swapoff`. Nothing spawns the `swapoff` binary, so the `unsafe`
-  surface stays at one block however many call sites appear.
+  `systemd::swapoff`, and every question about free swap areas through
+  `systemd::swap_area_free` (swapon(2) on an empty path, which claims an area
+  before it reads the path and activates nothing). Nothing spawns the
+  `swapoff` binary, so the `unsafe` surface stays at one block however many
+  call sites appear.
 - Reason: minimal `unsafe` surface; `swapoff(2)` has no safe wrapper in
   `nix` 0.30 (no `sys::swap` module under any feature) nor in `rustix` 1.1,
   and pulling in a crate to wrap one syscall would cost more than the single
@@ -35,23 +38,22 @@ not look for one.
   uphold the precondition. Dropping i18n removed the dependency, the block
   and the advisory together — the cheapest way to satisfy an invariant is
   not to need the code it constrains.
-- Validation: `grep -Rn 'unsafe' src/` returns exactly the documented block
-  in `systemd.rs`; `grep -n '#!\[deny(unsafe_code)\]' src/lib.rs`.
+- Validation: `grep -Rn 'unsafe {' src/` returns exactly the documented
+  block in `systemd.rs`; `grep -n '#!\[deny(unsafe_code)\]' src/lib.rs`.
 
 ## H2 — Subprocess argv
 
 ### H2.1 — `run_cmd_output` takes a vector argv; no `sh -c`
 
-- Rule: external binaries are spawned with `Command::new(<fixed binary>)`
-  and an argv of separate arguments; new call sites go through
-  `src/helpers.rs::run_cmd_output(&[&str])`. A handful of older sites
-  (`systemctl`, `systemd-escape`, `findmnt`, `mkswap`, `btrfs`, `chattr`,
-  `swapon`, `du`) build their own `Command` the same way — the full list is
-  ARCHITECTURE.md §5. `Command::new("sh"|"bash")` is forbidden in production
-  Rust (the `src/pre-systemd-swap` bash helper is shell by design).
+- Rule: every external binary is spawned by
+  `src/helpers.rs::run_cmd_output(&[&str])`, with a fixed binary and an argv
+  of separate arguments; the full list is ARCHITECTURE.md §5. No `sh -c`
+  (the `src/pre-systemd-swap` bash helper is shell by design).
 - Reason: paths and device names come from system detection; the rule
-  prevents injection in any future regression.
-- Validation: `! grep -RnE 'Command::new\("(sh|bash)"\)' src/`.
+  prevents injection in any future regression, and one spawner reports every
+  failure the same way, with the command line and its stderr.
+- Validation: `clippy.toml` bans `std::process::Command::new`, so Clippy
+  flags any spawn outside `run_cmd_output`.
 
 ### H2.2 — `systemd-escape` applied to every unit name derived from a path
 

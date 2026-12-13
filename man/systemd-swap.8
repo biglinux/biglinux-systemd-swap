@@ -8,7 +8,7 @@ systemd-swap \- Dynamic swap management for zram, zswap, and swap files.
 .RB [ \-\-dry\-run ]
 .RB [ \-h | \-\-help ]
 .RB [ \-V | \-\-version ]
-.I start|status|autoconfig
+.I start|status|autoconfig|config KEY...
 .SH DESCRIPTION
 systemd-swap is a daemon started by
 .B systemd-swap.service
@@ -31,6 +31,14 @@ systemd deactivates it.
 Print the status of systemd-swap; modules being used and their statuses.
 .IP autoconfig
 Print the recommended configuration for the current system without applying it.
+.IP "config KEY..."
+Print each KEY set in
+.BR swap.conf (5)
+or its drop-ins as KEY=VALUE, after the files are read in order and the values
+expanded as the daemon does; a KEY that is not set prints nothing. Values auto
+mode fills in are not included.
+.B pre-systemd-swap
+reads its settings this way.
 .SH OPTIONS
 .IP \-\-dry\-run
 Show what would be done without mutating system state. No

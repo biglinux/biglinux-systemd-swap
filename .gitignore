@@ -175,3 +175,6 @@ biglinux-livecd/
 # Local-only notes, not part of the repository
 SECURITY.md
 REVIEW.md
+
+# npm ci of the CI tools pinned in ci/package-lock.json
+ci/node_modules/

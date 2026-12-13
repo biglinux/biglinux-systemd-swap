@@ -48,13 +48,6 @@ package() {
     # Install user config
     install -Dm644 include/swap-default.conf "${pkgdir}/etc/systemd/swap.conf"
 
-    # Vendor sysctl file (page-cluster for zram); parity with $(SYSCTL_T).
-    # /usr/lib/sysctl.d leaves /etc/sysctl.d free for an administrator to
-    # shadow this file, and keeps the package out of a file-ownership conflict
-    # with auto-rules-io, which ships its own /etc/sysctl.d/91-memory.conf and
-    # would make pacman refuse the install.
-    install -Dm644 include/91-memory.conf "${pkgdir}/usr/lib/sysctl.d/91-memory.conf"
-
     # Install man pages
     install -Dm644 man/swap.conf.5 "${pkgdir}/usr/share/man/man5/swap.conf.5"
     install -Dm644 man/systemd-swap.8 "${pkgdir}/usr/share/man/man8/systemd-swap.8"

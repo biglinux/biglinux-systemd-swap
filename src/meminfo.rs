@@ -1,9 +1,10 @@
 // Memory information parser for /proc/meminfo
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::os::unix::ffi::OsStringExt;
+use std::path::PathBuf;
 
 use thiserror::Error;
 
@@ -12,122 +13,199 @@ pub enum MemInfoError {
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
     #[error("Missing field: {0}")]
-    MissingField(String),
+    MissingField(&'static str),
     #[error("Parse error: {0}")]
     ParseError(String),
 }
 
 pub type Result<T> = std::result::Result<T, MemInfoError>;
 
-/// Read memory stats from /proc/meminfo efficiently.
-/// Reads only until all requested fields are found, then stops.
-pub fn get_mem_stats(fields: &[&str]) -> Result<HashMap<String, u64>> {
-    let mut stats = HashMap::new();
-    let mut remaining: HashSet<&str> = fields.iter().copied().collect();
+/// The `/proc/meminfo` fields this daemon decides on, in bytes, all from one
+/// read so a monitor tick sees one consistent picture.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MemInfo {
+    pub mem_total: u64,
+    pub mem_available: u64,
+    pub swap_total: u64,
+    pub swap_free: u64,
+    /// Compressed bytes in the zswap pool (`Zswap`); 0 on kernels without it.
+    pub zswap_pool_bytes: u64,
+    /// Original size of the pages zswap holds (`Zswapped`): their swap slots
+    /// are allocated, but the data is still in RAM, not on disk.
+    pub zswapped_bytes: u64,
+}
 
-    let file = File::open("/proc/meminfo")?;
-    let reader = BufReader::new(file);
+impl MemInfo {
+    pub fn read() -> Result<Self> {
+        Self::parse(&std::fs::read_to_string("/proc/meminfo")?)
+    }
 
-    for line in reader.lines() {
-        let line = line?;
-
-        // Parse "Key:   value kB" format
-        if let Some(colon_pos) = line.find(':') {
-            let key = &line[..colon_pos];
-
-            if remaining.contains(key) {
-                let value_part = line[colon_pos + 1..].trim();
-                let parts: Vec<&str> = value_part.split_whitespace().collect();
-
-                let value = if parts.len() >= 2 && parts[1] == "kB" {
-                    parts[0]
-                        .parse::<u64>()
-                        .map_err(|e| MemInfoError::ParseError(e.to_string()))?
-                        * 1024
-                } else if !parts.is_empty() {
-                    parts[0]
-                        .parse::<u64>()
-                        .map_err(|e| MemInfoError::ParseError(e.to_string()))?
-                } else {
-                    continue;
-                };
-
-                stats.insert(key.to_string(), value);
-                remaining.remove(key);
-
-                // Early exit if all fields found
-                if remaining.is_empty() {
-                    break;
+    fn parse(text: &str) -> Result<Self> {
+        let mut info = Self::default();
+        let mut found = [false; 4];
+        for line in text.lines() {
+            let Some((key, rest)) = line.split_once(':') else {
+                continue;
+            };
+            let (field, required) = match key {
+                "MemTotal" => (&mut info.mem_total, Some(0)),
+                "MemAvailable" => (&mut info.mem_available, Some(1)),
+                "SwapTotal" => (&mut info.swap_total, Some(2)),
+                "SwapFree" => (&mut info.swap_free, Some(3)),
+                "Zswap" => (&mut info.zswap_pool_bytes, None),
+                "Zswapped" => (&mut info.zswapped_bytes, None),
+                _ => continue,
+            };
+            let mut parts = rest.split_whitespace();
+            let value = parts.next().and_then(|v| v.parse::<u64>().ok());
+            let scale = if parts.next() == Some("kB") { 1024 } else { 1 };
+            match (value.and_then(|v| v.checked_mul(scale)), required) {
+                (Some(v), required) => {
+                    *field = v;
+                    if let Some(i) = required {
+                        found[i] = true;
+                    }
                 }
+                (None, Some(_)) => {
+                    return Err(MemInfoError::ParseError(format!("{key}:{rest}")));
+                }
+                // Zswap fields only add detail; an unreadable one counts as empty.
+                (None, None) => {}
+            }
+        }
+        for (present, name) in
+            found
+                .iter()
+                .zip(["MemTotal", "MemAvailable", "SwapTotal", "SwapFree"])
+        {
+            if !present {
+                return Err(MemInfoError::MissingField(name));
+            }
+        }
+        Ok(info)
+    }
+
+    /// MemAvailable as a percentage of MemTotal (0-100). MemAvailable, not
+    /// MemFree: it counts the cache the kernel can reclaim.
+    pub fn free_ram_percent(&self) -> u8 {
+        (self.mem_available * 100 / self.mem_total.max(1)).min(100) as u8
+    }
+
+    /// Whether zswap holds any pages.
+    pub fn zswap_active(&self) -> bool {
+        self.zswapped_bytes > 0 || self.zswap_pool_bytes > 0
+    }
+
+    /// Free swap as a percentage of SwapTotal (0-100), counting the slots of
+    /// pages zswap still holds in RAM as free: they use no disk.
+    ///
+    /// Example: SwapTotal=24GB, SwapFree=5GB, Zswapped=10GB reads 62%, where
+    /// SwapFree alone reads 21%.
+    pub fn free_swap_percent_effective(&self) -> u8 {
+        let free = self
+            .swap_free
+            .saturating_add(self.zswapped_bytes)
+            .min(self.swap_total);
+        (free * 100 / self.swap_total.max(1)) as u8
+    }
+
+    /// The zswap pool as a percentage of its `max_pool_percent` share of RAM.
+    pub fn zswap_pool_percent(&self) -> u8 {
+        if !self.zswap_active() {
+            return 0;
+        }
+        let max_pool_percent: u64 =
+            std::fs::read_to_string("/sys/module/zswap/parameters/max_pool_percent")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(20);
+        let max_pool_size = self.mem_total * max_pool_percent / 100;
+        (self.zswap_pool_bytes * 100)
+            .checked_div(max_pool_size)
+            .map_or(0, |pct| pct.min(100) as u8)
+    }
+}
+
+/// One row of `/proc/swaps`, sizes in bytes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SwapArea {
+    /// The path as seen from the mount namespace that ran swapon.
+    pub name: PathBuf,
+    pub size_bytes: u64,
+    pub used_bytes: u64,
+    pub priority: i32,
+}
+
+/// The active swap areas, in the kernel's order; empty when `/proc/swaps`
+/// cannot be read.
+pub fn active_swaps() -> Vec<SwapArea> {
+    read_active_swaps().unwrap_or_default()
+}
+
+/// The active swap areas, or the error that kept `/proc/swaps` from being read.
+pub fn read_active_swaps() -> std::io::Result<Vec<SwapArea>> {
+    std::fs::read("/proc/swaps").map(|bytes| parse_swaps(&bytes))
+}
+
+/// Bytes, not text: a path is any bytes but NUL, so one name that is not
+/// UTF-8 must not hide the other rows.
+fn parse_swaps(bytes: &[u8]) -> Vec<SwapArea> {
+    // Filename Type Size Used Priority, sizes in KiB, after one header line.
+    bytes
+        .split(|&b| b == b'\n')
+        .skip(1)
+        .filter_map(|line| {
+            let mut fields = line
+                .split(u8::is_ascii_whitespace)
+                .filter(|field| !field.is_empty());
+            let name = PathBuf::from(OsString::from_vec(unescape_path(fields.next()?)));
+            let _kind = fields.next()?;
+            let mut number = || std::str::from_utf8(fields.next()?).ok();
+            let size_kib: u64 = number()?.parse().ok()?;
+            let used_kib: u64 = number()?.parse().ok()?;
+            let priority = number()?.parse().ok()?;
+            Some(SwapArea {
+                name,
+                size_bytes: size_kib.saturating_mul(1024),
+                used_bytes: used_kib.saturating_mul(1024),
+                priority,
+            })
+        })
+        .collect()
+}
+
+/// Undo the kernel's escaping of a path in /proc (`seq_file_path`): space,
+/// tab, newline and backslash are written as a backslash and three octal
+/// digits.
+fn unescape_path(field: &[u8]) -> Vec<u8> {
+    let mut path = Vec::with_capacity(field.len());
+    let mut rest = field;
+    while let Some((&byte, tail)) = rest.split_first() {
+        let code = tail
+            .get(..3)
+            .filter(|d| {
+                byte == b'\\'
+                    && (b'0'..=b'3').contains(&d[0])
+                    && d[1..].iter().all(|d| (b'0'..=b'7').contains(d))
+            })
+            .map(|d| (d[0] - b'0') << 6 | (d[1] - b'0') << 3 | (d[2] - b'0'));
+        match code {
+            Some(code) => {
+                path.push(code);
+                rest = &tail[3..];
+            }
+            None => {
+                path.push(byte);
+                rest = tail;
             }
         }
     }
-
-    if !remaining.is_empty() {
-        return Err(MemInfoError::MissingField(
-            remaining.into_iter().collect::<Vec<_>>().join(", "),
-        ));
-    }
-
-    Ok(stats)
+    path
 }
 
 /// Get total RAM in bytes
 pub fn get_ram_size() -> Result<u64> {
-    let stats = get_mem_stats(&["MemTotal"])?;
-    Ok(stats["MemTotal"])
-}
-
-/// Get free RAM percentage (0-100)
-/// Uses MemAvailable (includes reclaimable cache) instead of MemFree
-/// MemAvailable is the correct metric for "how much memory can applications use"
-/// MemFree only counts completely unused pages and is misleadingly low
-pub fn get_free_ram_percent() -> Result<u8> {
-    let stats = get_mem_stats(&["MemTotal", "MemAvailable"])?;
-    let percent = (stats["MemAvailable"] * 100) / stats["MemTotal"];
-    Ok(percent.min(100) as u8)
-}
-
-/// Get free swap percentage (0-100)
-pub fn get_free_swap_percent() -> Result<u8> {
-    let stats = get_mem_stats(&["SwapTotal", "SwapFree"])?;
-    let total = stats["SwapTotal"].max(1); // Prevent divide by zero
-    let percent = (stats["SwapFree"] * 100) / total;
-    Ok(percent.min(100) as u8)
-}
-
-/// Get free swap percentage accounting for zswap (0-100)
-///
-/// When zswap is active, the kernel allocates swap slots for pages entering zswap,
-/// reducing SwapFree. But those pages are still in RAM (compressed in zswap pool),
-/// NOT consuming disk space. We add back the Zswapped bytes (original uncompressed
-/// size of data held in zswap) to get the real disk-available swap.
-///
-/// Example: SwapTotal=24GB, SwapFree=5GB, Zswapped=10GB
-///   Naive free: 5/24 = 21%
-///   Effective free: (5+10)/24 = 62% (because 10GB is in RAM, not disk)
-pub fn get_free_swap_percent_effective() -> Result<u8> {
-    match get_effective_swap_usage() {
-        Ok(usage) if usage.swap_total > 0 => {
-            // Effective free = kernel-reported free + Zswapped (original data size in zswap RAM)
-            // Zswapped = uncompressed size of pages held in zswap pool
-            // These pages have swap slots allocated but are NOT on disk
-            let effective_free = usage
-                .swap_free
-                .saturating_add(if usage.zswap_active {
-                    usage.zswapped_original_bytes
-                } else {
-                    0
-                })
-                .min(usage.swap_total);
-            let percent = (effective_free * 100) / usage.swap_total;
-            Ok(percent.min(100) as u8)
-        }
-        _ => {
-            // Fallback to naive calculation
-            get_free_swap_percent()
-        }
-    }
+    Ok(MemInfo::read()?.mem_total)
 }
 
 /// Get page size from system
@@ -143,118 +221,6 @@ pub fn get_cpu_count() -> usize {
     std::thread::available_parallelism()
         .map(|p| p.get())
         .unwrap_or(1)
-}
-
-/// Effective swap usage information accounting for zswap
-#[derive(Debug, Default)]
-pub struct EffectiveSwapUsage {
-    /// Total swap space (bytes)
-    pub swap_total: u64,
-    /// Free swap space as reported by kernel (bytes)
-    pub swap_free: u64,
-    /// Compressed bytes in zswap RAM pool (Zswap field from /proc/meminfo)
-    pub zswap_pool_bytes: u64,
-    /// Original (uncompressed) bytes held in zswap RAM (Zswapped field from /proc/meminfo)
-    /// This is the amount of swap space that zswap is "saving" - these pages have swap
-    /// slots allocated but are NOT actually written to disk
-    pub zswapped_original_bytes: u64,
-    /// Zswap pool utilization percentage (0-100)
-    pub zswap_pool_percent: u8,
-    /// Whether zswap is active and has stored pages
-    pub zswap_active: bool,
-}
-
-/// Get effective swap usage accounting for zswap compression
-///
-/// When zswap is active, the kernel reports swap usage based on allocated slots,
-/// but most of those pages may still be in zswap's RAM pool and not written to disk.
-/// This function calculates the actual disk pressure.
-///
-/// Uses /proc/meminfo (Zswap, Zswapped) for basic stats - works without root!
-/// Optionally uses debugfs for additional statistics when running as root.
-pub fn get_effective_swap_usage() -> Result<EffectiveSwapUsage> {
-    // Try to get zswap stats from /proc/meminfo (available without root!)
-    // These fields were added in kernel 5.x
-    let zswap_fields = get_mem_stats_optional(&["Zswap", "Zswapped"]);
-    let (zswap_compressed, zswap_original) = match zswap_fields {
-        Ok(fields) => (
-            fields.get("Zswap").copied().unwrap_or(0),
-            fields.get("Zswapped").copied().unwrap_or(0),
-        ),
-        Err(_) => (0, 0),
-    };
-
-    let stats = get_mem_stats(&["MemTotal", "SwapTotal", "SwapFree"])?;
-    let swap_total = stats["SwapTotal"];
-    let swap_free = stats["SwapFree"];
-    let mem_total = stats["MemTotal"];
-
-    let mut result = EffectiveSwapUsage {
-        swap_total,
-        swap_free,
-        zswap_pool_bytes: zswap_compressed,
-        zswapped_original_bytes: zswap_original,
-        zswap_pool_percent: 0,
-        zswap_active: zswap_original > 0 || zswap_compressed > 0,
-    };
-
-    // Calculate pool utilization if zswap is active
-    if result.zswap_active {
-        let max_pool_percent: u64 =
-            std::fs::read_to_string("/sys/module/zswap/parameters/max_pool_percent")
-                .ok()
-                .and_then(|s| s.trim().parse().ok())
-                .unwrap_or(20);
-
-        let max_pool_size = mem_total * max_pool_percent / 100;
-        if let Some(pct) = (zswap_compressed * 100).checked_div(max_pool_size) {
-            result.zswap_pool_percent = pct.min(100) as u8;
-        }
-    }
-
-    Ok(result)
-}
-
-/// Read memory stats from `/proc/meminfo`, skipping fields that are absent or
-/// unparseable. Values are returned in bytes (kB lines multiplied by 1024).
-fn get_mem_stats_optional(fields: &[&str]) -> Result<HashMap<String, u64>> {
-    let mut stats = HashMap::new();
-    let mut remaining: HashSet<&str> = fields.iter().copied().collect();
-
-    let file = File::open("/proc/meminfo")?;
-    let reader = BufReader::new(file);
-
-    for line in reader.lines() {
-        let line = line?;
-
-        if let Some(colon_pos) = line.find(':') {
-            let key = &line[..colon_pos];
-
-            if remaining.contains(key) {
-                let value_part = line[colon_pos + 1..].trim();
-                let parts: Vec<&str> = value_part.split_whitespace().collect();
-
-                let value = if parts.len() >= 2 && parts[1] == "kB" {
-                    parts[0].parse::<u64>().ok().map(|v| v * 1024)
-                } else if !parts.is_empty() {
-                    parts[0].parse::<u64>().ok()
-                } else {
-                    None
-                };
-
-                if let Some(v) = value {
-                    stats.insert(key.to_string(), v);
-                    remaining.remove(key);
-
-                    if remaining.is_empty() {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(stats)
 }
 
 /// Sleep that ends early the moment memory pressure starts.
@@ -453,41 +419,87 @@ mod tests {
         assert_eq!(b.next(true).as_secs(), 5);
     }
 
+    /// Oracle: proc(5) and a /proc/swaps captured on a host with a zram
+    /// device and a swap file; escapes as the kernel's seq_file_path writes
+    /// them.
     #[test]
-    fn test_get_ram_size() {
-        let size = get_ram_size().unwrap();
-        assert!(size > 0);
+    fn swaps_rows_parse_in_bytes() {
+        let text: &[u8] = b"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n\
+                    /dev/zram0                              partition\t7864316\t\t1024\t\t32767\n\
+                    /swap\\040dir/\xff1                         file\t\t524284\t\t0\t\t-2\n\
+                    /broken file\n";
+        let swaps = parse_swaps(text);
+        assert_eq!(
+            swaps,
+            [
+                SwapArea {
+                    name: "/dev/zram0".into(),
+                    size_bytes: 7_864_316 * 1024,
+                    used_bytes: 1024 * 1024,
+                    priority: 32767,
+                },
+                SwapArea {
+                    name: PathBuf::from(OsString::from_vec(b"/swap dir/\xff1".to_vec())),
+                    size_bytes: 524_284 * 1024,
+                    used_bytes: 0,
+                    priority: -2,
+                },
+            ]
+        );
+        assert!(parse_swaps(b"Filename Type Size Used Priority\n").is_empty());
     }
 
     #[test]
-    fn test_get_free_ram_percent() {
-        let percent = get_free_ram_percent().unwrap();
-        assert!(percent <= 100);
+    fn path_escapes_decode_and_others_stay() {
+        assert_eq!(unescape_path(br"/a\040b\011c\012d\134e"), b"/a b\tc\nd\\e");
+        assert_eq!(unescape_path(br"/x\09\0\777"), br"/x\09\0\777");
+    }
+
+    /// Oracle: proc(5), values in kB scaled by hand.
+    #[test]
+    fn meminfo_parses_one_snapshot() {
+        let text = "MemTotal:       16000000 kB\nMemFree:  1 kB\nMemAvailable:    4000000 kB\n\
+                    SwapTotal:       8000000 kB\nSwapFree:        2000000 kB\n\
+                    Zswap:            500000 kB\nZswapped:        3000000 kB\nHugePages_Total: 0\n";
+        let m = MemInfo::parse(text).unwrap();
+        assert_eq!(m.mem_total, 16_000_000 * 1024);
+        assert_eq!(m.zswapped_bytes, 3_000_000 * 1024);
+        assert_eq!(m.free_ram_percent(), 25);
+        // (2 + 3) GB of 8 GB free once zswap's slots count as free.
+        assert_eq!(m.free_swap_percent_effective(), 62);
+        assert!(m.zswap_active());
     }
 
     #[test]
-    fn free_swap_percent_bounded() {
-        if let Ok(pct) = get_free_swap_percent() {
-            assert!(pct <= 100);
-        }
+    fn meminfo_without_zswap_or_swap() {
+        let text = "MemTotal: 1000 kB\nMemAvailable: 2000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n";
+        let m = MemInfo::parse(text).unwrap();
+        assert!(!m.zswap_active());
+        assert_eq!(m.free_ram_percent(), 100);
+        assert_eq!(m.free_swap_percent_effective(), 0);
+        assert_eq!(m.zswap_pool_percent(), 0);
     }
 
     #[test]
-    fn free_swap_percent_effective_bounded() {
-        if let Ok(pct) = get_free_swap_percent_effective() {
-            assert!(pct <= 100);
-        }
+    fn meminfo_refuses_missing_or_garbled_fields() {
+        assert!(matches!(
+            MemInfo::parse("MemTotal: 1000 kB\nMemAvailable: 1 kB\nSwapTotal: 0 kB\n"),
+            Err(MemInfoError::MissingField("SwapFree"))
+        ));
+        assert!(matches!(
+            MemInfo::parse("MemTotal: x kB\n"),
+            Err(MemInfoError::ParseError(_))
+        ));
+        assert!(matches!(
+            MemInfo::parse(""),
+            Err(MemInfoError::MissingField(_))
+        ));
     }
 
     #[test]
-    fn get_mem_stats_missing_field_errors() {
-        let res = get_mem_stats(&["NonexistentField_XYZ"]);
-        assert!(matches!(res, Err(MemInfoError::MissingField(_))));
-    }
-
-    #[test]
-    fn get_mem_stats_reads_known_field() {
-        let stats = get_mem_stats(&["MemTotal"]).unwrap();
-        assert!(stats["MemTotal"] > 0);
+    fn meminfo_reads_this_host() {
+        let m = MemInfo::read().unwrap();
+        assert!(m.mem_total > 0 && m.free_ram_percent() <= 100);
+        assert!(m.free_swap_percent_effective() <= 100);
     }
 }

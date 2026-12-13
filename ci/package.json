@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "Tools the CI complexity job runs, pinned with package-lock.json.",
+  "devDependencies": {
+    "jscpd": "4.2.4"
+  }
+}
