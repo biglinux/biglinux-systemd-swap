@@ -29,6 +29,11 @@ pub enum SwapFileError {
     Systemd(#[from] crate::systemd::SystemdError),
     #[error("Invalid swapfile_path")]
     InvalidPath,
+    #[error(
+        "swapfile_path {0:?} is a plain directory in the root subvolume, and btrfs cannot \
+         snapshot a subvolume holding an active swap file; use a subvolume of its own"
+    )]
+    InRootSubvolume(PathBuf),
     #[error("Invalid swapfile_chunk_size: {0}")]
     InvalidChunkSize(String),
     #[error("Not enough space")]
@@ -466,6 +471,15 @@ impl SwapFile {
                         swapfile_config.path
                     );
                 }
+            }
+
+            // A swap file in the subvolume mounted at `/` makes the kernel
+            // refuse every snapshot of the root.
+            if !is_btrfs_subvolume(&swapfile_config.path)
+                && btrfs_rootid(&swapfile_config.path)
+                    .is_some_and(|id| btrfs_rootid(Path::new("/")) == Some(id))
+            {
+                return Err(SwapFileError::InRootSubvolume(swapfile_config.path));
             }
 
             // NOCOW on the directory, so every file created in it inherits it:
@@ -1004,7 +1018,8 @@ impl SwapFile {
                 {
                     info!(
                         "swapFC: all {} file(s) >= 85% full, disk_free={}% - expanding (stress trigger)",
-                        swap_files.len(), disk_free_percent
+                        swap_files.len(),
+                        disk_free_percent
                     );
                     settled = false;
                     if self.create_swapfile(routine_size(), false).is_ok() {
@@ -1366,6 +1381,19 @@ fn own_unit(index: u32, path: &Path) -> Option<PathBuf> {
             })
         })
         .map(PathBuf::from)
+}
+
+/// Id of the btrfs subvolume holding `path`; `None` when btrfs cannot say.
+fn btrfs_rootid(path: &Path) -> Option<u64> {
+    run_cmd_output(&[
+        "btrfs",
+        "inspect-internal",
+        "rootid",
+        &path.to_string_lossy(),
+    ])
+    .ok()?
+    .parse()
+    .ok()
 }
 
 /// Check if path is a btrfs subvolume

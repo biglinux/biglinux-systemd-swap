@@ -138,7 +138,7 @@ sizes are `u64`, paths are `Path`, unit names are first run through
 | `mkswap`         | `zram.rs`, `swapfile.rs`            | `mkswap [-L <label>] <path>`; path from the internal allocator.       |
 | `systemd-run`    | `systemd.rs`                        | `systemd-run --wait --quiet --collect -- swapon [--priority <i32>] [--discard] <path>`: swapon in the host mount namespace, before `daemon-reload`. |
 | `du`             | `main.rs`                           | `du -s --block-size=1 <swapfile-path>` (read-only, `status`).         |
-| `btrfs`          | `swapfile.rs`, `zram.rs`, `autoconfig.rs` | `btrfs subvolume create/show` on managed paths; `btrfs filesystem usage -b` (read-only) before a swap file is allocated. |
+| `btrfs`          | `swapfile.rs`, `zram.rs`, `autoconfig.rs` | `btrfs subvolume create/show` and `btrfs inspect-internal rootid` on managed paths; `btrfs filesystem usage -b` (read-only) before a swap file is allocated. |
 | `chattr`         | `swapfile.rs`, `zram.rs`            | `chattr +C` on managed swap and writeback paths (NOCOW for btrfs).    |
 | `losetup`        | `zram.rs`                           | `losetup -f --show --direct-io=on <store>` / `-d /dev/loopN` for the zram writeback store. |
 | `fallocate`      | `swapfile.rs`                       | `fallocate --length <size-bytes> -- <path>` (btrfs swap files); size is `u64`. |

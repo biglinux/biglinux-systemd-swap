@@ -284,8 +284,12 @@ if [[ "$subvolume" == "1" ]] && [[ "$toplevelid" != "5" ]]; then
         mkdir -p "/$swapfcfolder"
     fi
 
-    # Mount the subvolume
-    if ! mount "/$swapfcfolder"; then
+    # Mount through systemd: this unit runs in a private mount namespace
+    # (ProtectControlGroups=yes), so a plain mount here is gone when it exits
+    # and the daemon would create the swap file in the root subvolume, which
+    # btrfs then refuses to snapshot.
+    mount_unit=$(systemd-escape --path --suffix=mount "/$swapfcfolder")
+    if ! systemctl start "$mount_unit"; then
         die "Failed to mount /$swapfcfolder"
     fi
 
