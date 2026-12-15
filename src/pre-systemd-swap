@@ -169,7 +169,12 @@ if [[ "$fstype" == "btrfs" ]]; then
     elif [[ "$swapfcfolder" == */* ]]; then
         if command -v btrfs >/dev/null; then
             mkdir -p "/${swapfcfolder%/*}"
-            if [[ $(stat -f -c %T "/${swapfcfolder%/*}") == btrfs ]] &&
+            if [[ -e "/$swapfcfolder" ]]; then
+                deeper_fstype=$(stat -f -c %T "/$swapfcfolder")
+            else
+                deeper_fstype=$(stat -f -c %T "/${swapfcfolder%/*}")
+            fi
+            if [[ $deeper_fstype == btrfs ]] && ! mountpoint -q "/$swapfcfolder" &&
                 ! btrfs subvolume show "/$swapfcfolder" &>/dev/null; then
                 if remove_unused_swap_files "/$swapfcfolder" "/$swapfcfolder"; then
                     rmdir -- "/$swapfcfolder" 2>/dev/null || true
