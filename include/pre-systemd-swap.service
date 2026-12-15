@@ -23,11 +23,14 @@
 #     Unit pulls modprobe@zram.service; module load must be allowed.
 #
 #   PrivateTmp=no
-#     Script does `mount $rootpartition /mnt` and expects the mount to be
-#     visible to the host (subsequent boot stages and systemd-swap.service
-#     read /etc/fstab and the mounted subvolume). PrivateTmp=yes implies a
-#     private mount namespace which would hide /mnt and /<swapfolder> mounts
-#     from the rest of the system.
+#     Nothing the script writes is temporary: /etc/fstab and the swap
+#     subvolume outlive the unit, and the unit's /tmp holds nothing of it.
+#
+#   Mounts
+#     ProtectControlGroups=yes gives the unit a private mount namespace, so a
+#     mount the script makes ends with it. The script mounts the btrfs top
+#     level on /mnt only for itself, and has systemd mount /<swapfolder>,
+#     which systemd-swap.service needs mounted before it creates a swap file.
 #
 #   SystemCallFilter mirrors systemd-swap.service: needs @swap (swapoff) and
 #     @mount (mount/umount) on top of @system-service.

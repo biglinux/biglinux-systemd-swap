@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,11 @@ pub enum SwapFileError {
     Systemd(#[from] crate::systemd::SystemdError),
     #[error("Invalid swapfile_path")]
     InvalidPath,
+    #[error(
+        "swapfile_path {0:?} is a plain directory in the subvolume of / or /home, and btrfs \
+         cannot snapshot a subvolume holding an active swap file; use a subvolume of its own"
+    )]
+    InSnapshotSubvolume(PathBuf),
     #[error("Invalid swapfile_chunk_size: {0}")]
     InvalidChunkSize(String),
     #[error("Not enough space")]
@@ -466,6 +472,18 @@ impl SwapFile {
                         swapfile_config.path
                     );
                 }
+            }
+
+            // The kernel refuses to snapshot a subvolume holding an active
+            // swap file, and restore points copy those of `/` and `/home`.
+            // btrfs gives each subvolume its own device number.
+            let device = |path: &Path| fs::metadata(path).ok().map(|meta| meta.dev());
+            if !is_btrfs_subvolume(&swapfile_config.path)
+                && device(&swapfile_config.path).is_some_and(|dev| {
+                    device(Path::new("/")) == Some(dev) || device(Path::new("/home")) == Some(dev)
+                })
+            {
+                return Err(SwapFileError::InSnapshotSubvolume(swapfile_config.path));
             }
 
             // NOCOW on the directory, so every file created in it inherits it:
@@ -1004,7 +1022,8 @@ impl SwapFile {
                 {
                     info!(
                         "swapFC: all {} file(s) >= 85% full, disk_free={}% - expanding (stress trigger)",
-                        swap_files.len(), disk_free_percent
+                        swap_files.len(),
+                        disk_free_percent
                     );
                     settled = false;
                     if self.create_swapfile(routine_size(), false).is_ok() {
