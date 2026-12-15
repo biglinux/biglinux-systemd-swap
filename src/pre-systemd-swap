@@ -24,6 +24,27 @@ log_info() {
     printf 'INFO: %s\n' "$1"
 }
 
+# Removes the daemon's swap files in directory $1, which /proc/swaps would list
+# as $2/<number>, unless one of them is in use. Fails when one is kept.
+remove_unused_swap_files() {
+    local file name kept=0
+    if [[ ! -d $1 || -L $1 ]]; then
+        return 0
+    fi
+    for file in "$1"/*; do
+        name=${file##*/}
+        if [[ $name == *[!0-9]* || ! -f $file || -L $file ]]; then
+            continue
+        fi
+        if grep -q "^$2/${name}[[:space:]]" /proc/swaps || ! rm -f -- "$file"; then
+            kept=1
+        else
+            log_info "Removed unused swap file $2/$name"
+        fi
+    done
+    return "$kept"
+}
+
 # =============================================================================
 # Configuration Parsing
 # =============================================================================
@@ -128,9 +149,10 @@ fstype=$(lsblk -fno FSTYPE "$rootpartition" 2>/dev/null || printf '%s\n' "unknow
 # On a btrfs root the directory becomes subvolume @<folder> mounted at
 # /<folder>, which only a single top-level directory can be: /var/swap would
 # mount a new @var over the live /var, and /mnt/data/swapfile may sit on
-# another filesystem altogether. A deeper path that does not exist yet becomes
-# a subvolume nested in place, since btrfs refuses to snapshot a subvolume
-# holding an active swap file.
+# another filesystem altogether. A deeper path becomes a subvolume nested in
+# place, since btrfs refuses to snapshot a subvolume holding an active swap
+# file; a plain directory there is replaced only while it holds nothing but
+# unused swap files.
 #
 # A mount point is left alone: it is either the subvolume from an earlier run
 # or a separate file system, such as /home on its own partition. So is a
@@ -145,12 +167,20 @@ if [[ "$fstype" == "btrfs" ]]; then
             log_info "swap_mode=disabled uses no swap directory, skipping subvolume setup"
         fi
     elif [[ "$swapfcfolder" == */* ]]; then
-        if [[ ! -e "/$swapfcfolder" ]] && command -v btrfs >/dev/null; then
+        if command -v btrfs >/dev/null; then
             mkdir -p "/${swapfcfolder%/*}"
-            if [[ $(stat -f -c %T "/${swapfcfolder%/*}") == btrfs ]]; then
-                log_info "Creating subvolume /$swapfcfolder"
-                if ! btrfs subvolume create "/$swapfcfolder"; then
-                    printf 'WARN: %s\n' "could not create subvolume /$swapfcfolder" >&2
+            if [[ $(stat -f -c %T "/${swapfcfolder%/*}") == btrfs ]] &&
+                ! btrfs subvolume show "/$swapfcfolder" &>/dev/null; then
+                if remove_unused_swap_files "/$swapfcfolder" "/$swapfcfolder"; then
+                    rmdir -- "/$swapfcfolder" 2>/dev/null || true
+                fi
+                if [[ -e "/$swapfcfolder" ]]; then
+                    log_info "/$swapfcfolder holds other files, keeping it as a plain directory"
+                else
+                    log_info "Creating subvolume /$swapfcfolder"
+                    if ! btrfs subvolume create "/$swapfcfolder"; then
+                        printf 'WARN: %s\n' "could not create subvolume /$swapfcfolder" >&2
+                    fi
                 fi
             fi
         fi
@@ -162,17 +192,8 @@ if [[ "$fstype" == "btrfs" ]]; then
         # /proc/swaps still lists may be in use and is left alone.
         if [[ $(findmnt -no FSROOT "/$swapfcfolder") == "/@$swapfcfolder" ]] &&
             mount -o subvolid=5 "$rootpartition" /mnt; then
-            hidden=/mnt$(findmnt -no FSROOT /)/$swapfcfolder
-            for file in "$hidden"/*; do
-                name=${file##*/}
-                if [[ $name == *[!0-9]* || ! -f $file || -L $file ]]; then
-                    continue
-                fi
-                if ! grep -q "^/$swapfcfolder/${name}[[:space:]]" /proc/swaps; then
-                    log_info "Removing swap file $name left hidden under /$swapfcfolder"
-                    rm -f -- "$file"
-                fi
-            done
+            # A file kept in use is removed at a later boot.
+            remove_unused_swap_files "/mnt$(findmnt -no FSROOT /)/$swapfcfolder" "/$swapfcfolder" || true
             umount /mnt
         fi
     elif [[ -L "/$swapfcfolder" ]]; then
