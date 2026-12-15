@@ -25,18 +25,21 @@ log_info() {
 }
 
 # Removes the daemon's swap files in directory $1, which /proc/swaps would list
-# as $2/<number>, unless one of them is in use. Fails when one is kept.
+# as $2/<number>, unless one of them is in use. Fails when one is kept or the
+# swap table cannot be read.
 remove_unused_swap_files() {
-    local file name kept=0
+    local LC_ALL=C file name swaps kept=0
     if [[ ! -d $1 || -L $1 ]]; then
         return 0
     fi
+    swaps=$'\n'$(</proc/swaps) || return 1
     for file in "$1"/*; do
         name=${file##*/}
-        if [[ $name == *[!0-9]* || ! -f $file || -L $file ]]; then
+        # The daemon's names: a u32 above zero, without leading zeros.
+        if [[ ! $name =~ ^[1-9][0-9]{0,9}$ ]] || ((name > 4294967295)) || [[ ! -f $file || -L $file ]]; then
             continue
         fi
-        if grep -q "^$2/${name}[[:space:]]" /proc/swaps || ! rm -f -- "$file"; then
+        if [[ $swaps == *$'\n'"$2/$name"[[:space:]]* ]] || ! rm -f -- "$file"; then
             kept=1
         else
             log_info "Removed unused swap file $2/$name"
