@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -30,10 +31,10 @@ pub enum SwapFileError {
     #[error("Invalid swapfile_path")]
     InvalidPath,
     #[error(
-        "swapfile_path {0:?} is a plain directory in the root subvolume, and btrfs cannot \
-         snapshot a subvolume holding an active swap file; use a subvolume of its own"
+        "swapfile_path {0:?} is a plain directory in the subvolume of / or /home, and btrfs \
+         cannot snapshot a subvolume holding an active swap file; use a subvolume of its own"
     )]
-    InRootSubvolume(PathBuf),
+    InSnapshotSubvolume(PathBuf),
     #[error("Invalid swapfile_chunk_size: {0}")]
     InvalidChunkSize(String),
     #[error("Not enough space")]
@@ -473,13 +474,16 @@ impl SwapFile {
                 }
             }
 
-            // A swap file in the subvolume mounted at `/` makes the kernel
-            // refuse every snapshot of the root.
+            // The kernel refuses to snapshot a subvolume holding an active
+            // swap file, and restore points copy those of `/` and `/home`.
+            // btrfs gives each subvolume its own device number.
+            let device = |path: &Path| fs::metadata(path).ok().map(|meta| meta.dev());
             if !is_btrfs_subvolume(&swapfile_config.path)
-                && btrfs_rootid(&swapfile_config.path)
-                    .is_some_and(|id| btrfs_rootid(Path::new("/")) == Some(id))
+                && device(&swapfile_config.path).is_some_and(|dev| {
+                    device(Path::new("/")) == Some(dev) || device(Path::new("/home")) == Some(dev)
+                })
             {
-                return Err(SwapFileError::InRootSubvolume(swapfile_config.path));
+                return Err(SwapFileError::InSnapshotSubvolume(swapfile_config.path));
             }
 
             // NOCOW on the directory, so every file created in it inherits it:
@@ -1381,19 +1385,6 @@ fn own_unit(index: u32, path: &Path) -> Option<PathBuf> {
             })
         })
         .map(PathBuf::from)
-}
-
-/// Id of the btrfs subvolume holding `path`; `None` when btrfs cannot say.
-fn btrfs_rootid(path: &Path) -> Option<u64> {
-    run_cmd_output(&[
-        "btrfs",
-        "inspect-internal",
-        "rootid",
-        &path.to_string_lossy(),
-    ])
-    .ok()?
-    .parse()
-    .ok()
 }
 
 /// Check if path is a btrfs subvolume

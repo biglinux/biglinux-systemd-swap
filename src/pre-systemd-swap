@@ -128,8 +128,9 @@ fstype=$(lsblk -fno FSTYPE "$rootpartition" 2>/dev/null || printf '%s\n' "unknow
 # On a btrfs root the directory becomes subvolume @<folder> mounted at
 # /<folder>, which only a single top-level directory can be: /var/swap would
 # mount a new @var over the live /var, and /mnt/data/swapfile may sit on
-# another filesystem altogether. A deeper path is only created, as on any
-# other filesystem.
+# another filesystem altogether. A deeper path that does not exist yet becomes
+# a subvolume nested in place, since btrfs refuses to snapshot a subvolume
+# holding an active swap file.
 #
 # A mount point is left alone: it is either the subvolume from an earlier run
 # or a separate file system, such as /home on its own partition. So is a
@@ -144,11 +145,36 @@ if [[ "$fstype" == "btrfs" ]]; then
             log_info "swap_mode=disabled uses no swap directory, skipping subvolume setup"
         fi
     elif [[ "$swapfcfolder" == */* ]]; then
-        log_info "swapfile_path=$swapfcpath is not a top-level directory, skipping the btrfs subvolume"
+        if [[ ! -e "/$swapfcfolder" ]] && command -v btrfs >/dev/null; then
+            mkdir -p "/${swapfcfolder%/*}"
+            if [[ $(stat -f -c %T "/${swapfcfolder%/*}") == btrfs ]]; then
+                log_info "Creating subvolume /$swapfcfolder"
+                if ! btrfs subvolume create "/$swapfcfolder"; then
+                    printf 'WARN: %s\n' "could not create subvolume /$swapfcfolder" >&2
+                fi
+            fi
+        fi
     elif ! command -v btrfs >/dev/null; then
         log_info "btrfs-progs is not installed, skipping the btrfs subvolume"
     elif mountpoint -q "/$swapfcfolder"; then
-        :
+        # Swap files a boot made in the plain directory before the subvolume
+        # was mounted over it stay hidden in the root subvolume. One whose path
+        # /proc/swaps still lists may be in use and is left alone.
+        if [[ $(findmnt -no FSROOT "/$swapfcfolder") == "/@$swapfcfolder" ]] &&
+            mount -o subvolid=5 "$rootpartition" /mnt; then
+            hidden=/mnt$(findmnt -no FSROOT /)/$swapfcfolder
+            for file in "$hidden"/*; do
+                name=${file##*/}
+                if [[ $name == *[!0-9]* || ! -f $file || -L $file ]]; then
+                    continue
+                fi
+                if ! grep -q "^/$swapfcfolder/${name}[[:space:]]" /proc/swaps; then
+                    log_info "Removing swap file $name left hidden under /$swapfcfolder"
+                    rm -f -- "$file"
+                fi
+            done
+            umount /mnt
+        fi
     elif [[ -L "/$swapfcfolder" ]]; then
         log_info "/$swapfcfolder is a symbolic link, skipping the btrfs subvolume"
     elif [[ -n "$(find "/$swapfcfolder" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]]; then
