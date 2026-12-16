@@ -107,7 +107,8 @@ the service unit's ReadWritePaths=.
 .IP zram_writeback_threshold=
 Only write back while the pool holds more than this percentage of
 .B zram_mem_limit
-(default 80). No store is created when
+(default 80). The pool gets that full only with data that barely compresses; at
+the usual 3\(en4x the pass does not run. No store is created when
 .B zram_writeback_path
 is on a rotational disk.
 .IP zram_writeback_idle=
@@ -153,7 +154,9 @@ No file is removed while free RAM is under this percentage (default 20). Below i
 .IP swapfile_free_swap_perc=
 Create a file when the files' free space falls under this percentage (default 40).
 .IP swapfile_remove_free_swap_perc=
-Remove a file when the files' free space is above this percentage (default 70).
+Remove a file when the files' free space is above this percentage (default 70)
+and the swap left without it would be at least 30% free, more where there is
+little swap.
 .IP swapfile_frequency=
 Seconds between checks while free RAM or swap use changes, 1\(en86400
 (default 1). While free RAM moves by a point at most and swap by less than

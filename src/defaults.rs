@@ -67,6 +67,9 @@ pub const ZRAM_WRITEBACK_SIZE: &str = "50%";
 // run: only when the pool nears its budget. A program whose pages went to the
 // store comes back about 14 times slower than from zram even on NVMe (1 GB:
 // 24 s against 1.7 s), so pages stay in RAM while the pool still has room.
+// Expansion commits 65% of the limit, so only data that barely compresses, or
+// churn toward it, takes the pool this far; there a page written frees most of
+// a page of RAM, where at 3.5x it would free less than a third.
 pub const ZRAM_WRITEBACK_THRESHOLD: u8 = 80;
 // Seconds a page must go untouched to qualify. Anonymous memory idle for an
 // hour is cold by any measure, and the kernel tracks the age itself.

@@ -57,8 +57,9 @@ Each zram device uses:
   rest — compressible pages leaving free slots behind without the RAM to back
   them — incompressible pages are written to the writeback store on disk
 - **Writeback**: idle pages go to the store only once the pool holds 80% of
-  its budget, and a pool on a rotational disk gets no store at all: a page read
-  back from it is one random disk read
+  its budget, which takes data that barely compresses; at the usual 3-4x they
+  stay in zram, where a program comes back faster. A pool on a rotational disk
+  gets no store at all: a page read back from it is one random disk read
 - **Priority**: 32767 for the first device, one less for each later one
   (kernel uses zram before disk swap)
 
@@ -88,7 +89,8 @@ cannot start, they run behind zswap instead, as in `zswap+swapfile`):
 - **Created when**: free space in the files < 40%, every file ≥ 85% full, or
   free RAM ≤ 20% with total free swap under 15% (ahead of systemd-oomd's
   default 90% swap limit)
-- **Removed when**: free space in the files > 70% and free RAM > 20%
+- **Removed when**: free space in the files > 70%, free RAM > 20%, and the swap
+  left without the file is at least 30% free (more where there is little swap)
 
 ### Zswap Mode
 
@@ -269,7 +271,8 @@ Memory pressure (free RAM < threshold)
 SwapFile monitor (every 1s, up to 60s while RAM and swap hold still):
   ├─ files' free space < 40% → create 512MB swap file
   ├─ free_ram ≤ 20% and total free swap < 15% → create a headroom file now
-  └─ files' free space > 70% and free_ram > 20% → remove an idle file
+  └─ files' free space > 70%, free_ram > 20%, ≥ 30% of the swap left free
+     → remove an idle file
 
 ZramPool monitor (every 5s, up to 60s while the pool holds still):
   ├─ utilization > 85% → add zram device (up to 8)
