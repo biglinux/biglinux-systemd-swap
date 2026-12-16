@@ -104,6 +104,18 @@ fn headroom_file_size(floor: u64, free: u64, chunk: u64) -> u64 {
         .max(chunk)
 }
 
+/// Whether SwapFree stays clear of the headroom floor once a file of `size` is
+/// gone; under it, the headroom trigger would create the file again as soon as
+/// RAM runs short. Clear means twice the floor, the level `headroom_file_size`
+/// restores, or 70% of the swap left where that is less: on small hosts twice
+/// the floor can exceed all the swap there is. With under two chunks left the
+/// trigger fires at any RAM dip, so the file stays.
+fn headroom_survives_removal(size: u64, total: u64, free: u64, chunk: u64) -> bool {
+    let left = total.saturating_sub(size);
+    let floor = headroom_floor(left, chunk);
+    free.saturating_sub(size) >= (left / 100 * 70).clamp(floor, floor.saturating_mul(2))
+}
+
 /// Size of a file the stress and normal triggers add: half of what our files
 /// hold, never below `chunk`, rounded up to whole MiB for mkswap.
 ///
@@ -589,6 +601,8 @@ impl SwapFile {
     fn find_safe_removal_candidate<'a>(
         &self,
         files: &'a [SwapFileInfo],
+        swap_total: u64,
+        swap_free: u64,
     ) -> Option<&'a SwapFileInfo> {
         if files.len() <= self.config.min_count as usize {
             return None; // Don't remove below minimum
@@ -613,7 +627,16 @@ impl SwapFile {
         candidates
             .into_iter()
             .find(|&candidate| self.can_safely_remove(candidate, files))
-            .map(|v| v as _)
+            // Waits for this one instead of trying a smaller file, which would
+            // leave the largest as the file kept at `min_count`.
+            .filter(|candidate| {
+                headroom_survives_removal(
+                    candidate.size_bytes,
+                    swap_total,
+                    swap_free,
+                    self.config.chunk_size,
+                )
+            })
     }
 
     /// Verify if it's safe to remove a specific file
@@ -747,37 +770,43 @@ impl SwapFile {
     }
 
     /// Remove empty adopted swapfiles above min_count at startup (no cooldown).
-    /// Iterates lowest-priority (last created) first for cleanest teardown order.
+    /// Largest first, as in the monitor, so the smallest is the one kept.
     fn shed_excess_empty_adopted(&mut self) {
         // The same RAM guard as the monitor's contraction. A restart no longer
         // swaps anything off, so it can land under load: measured on the
         // notebook, file #2 went at 4% free RAM and the emergency path created
         // it again seconds later.
-        let free_ram = MemInfo::read().map_or(100, |m| m.free_ram_percent());
-        if free_ram <= self.config.free_ram_perc {
+        let ram_comfortable =
+            MemInfo::read().is_ok_and(|m| m.free_ram_percent() > self.config.free_ram_perc);
+        if !ram_comfortable {
             return;
         }
         let swap_files = self.get_swapfiles_info();
 
-        // Collect paths to remove: empty files, lowest priority first
-        let to_remove: Vec<PathBuf> = swap_files
-            .iter()
-            .rev() // swap_files sorted high→low priority; reverse = low→high = last-created first
-            .filter(|f| f.used_bytes == 0)
-            .map(|f| f.path.clone())
-            .collect();
+        let mut to_remove: Vec<&SwapFileInfo> =
+            swap_files.iter().filter(|f| f.used_bytes == 0).collect();
+        to_remove.sort_by_key(|f| std::cmp::Reverse(f.size_bytes));
 
-        for path in to_remove {
-            if self.allocated <= self.config.min_count {
+        for file in to_remove {
+            // Read again for each file: the one just removed took its free swap.
+            let headroom_survives = MemInfo::read().is_ok_and(|m| {
+                headroom_survives_removal(
+                    file.size_bytes,
+                    m.swap_total,
+                    m.swap_free,
+                    self.config.chunk_size,
+                )
+            });
+            if self.allocated <= self.config.min_count || !headroom_survives {
                 break;
             }
             info!(
                 "swapFC: startup cleanup: removing empty surplus file {} ({} active, min {})",
-                path.display(),
+                file.path.display(),
                 self.allocated,
                 self.config.min_count
             );
-            let _ = self.destroy_swapfile_by_path(&path);
+            let _ = self.destroy_swapfile_by_path(&file.path);
         }
     }
 
@@ -832,14 +861,9 @@ impl SwapFile {
 
     /// Run the swap monitoring loop with controlled expansion/contraction
     ///
-    /// Expansion: triggered ONLY by swap pressure (free_swap < free_swap_perc)
-    /// This follows the proven approach from the old Python version:
-    /// - The first file is always created at startup (min_count >= 1)
-    /// - Additional files are created only when swap space is genuinely running low
-    /// - With zswap, the kernel manages the RAM pool <-> disk writeback automatically,
-    ///   so we only need to ensure there's enough disk-backed swap available
-    ///
-    /// Contraction: removes files when swap is abundant (free_swap > remove_free_swap_perc)
+    /// Adds a file when all swap runs out while RAM is short, or when our own
+    /// files fill up. Removes one when our files are mostly free, RAM is not
+    /// short and the swap left keeps its headroom.
     pub fn run(&mut self) -> Result<()> {
         notify_ready();
 
@@ -963,9 +987,9 @@ impl SwapFile {
                 // and a new file stays at Used=0; contraction then deletes it
                 // and the next tick recreates it (observed: 9 creates, 7 deletes
                 // in one boot, none ever used). Keying on the whole stack keeps
-                // the file for when zram is nearly spent, and keying on RAM at
-                // `free_ram_perc` -- the same line contraction needs RAM above
-                // before it removes anything -- keeps the two from flapping.
+                // the file for when zram is nearly spent. RAM hovering at
+                // `free_ram_perc` crosses that line every minute, so what keeps
+                // the two from flapping is `headroom_survives_removal`.
                 let (swap_total, swap_free) = usage
                     .as_ref()
                     .map(|u| (u.swap_total, u.swap_free))
@@ -1085,7 +1109,12 @@ impl SwapFile {
                 // and the chunk went away exactly when RAM was getting short.
                 let ram_comfortable = free_ram > self.config.free_ram_perc;
                 if disk_free_percent > remove_threshold && ram_comfortable && removal_cooldown_ok {
-                    if let Some(candidate) = self.find_safe_removal_candidate(&swap_files) {
+                    let (swap_total, swap_free) = usage
+                        .as_ref()
+                        .map_or((0, 0), |u| (u.swap_total, u.swap_free));
+                    if let Some(candidate) =
+                        self.find_safe_removal_candidate(&swap_files, swap_total, swap_free)
+                    {
                         info!(
                             "swapFC: disk_free={}% > {}% (thresh), free_ram={}%, removing {} (usage: {}%)",
                             disk_free_percent,
@@ -1506,11 +1535,66 @@ mod tests {
                 ..info(mb * MB, 0)
             })
             .collect();
-        let candidate = swapfc().find_safe_removal_candidate(&files);
+        let candidate = swapfc().find_safe_removal_candidate(&files, 20_000 * MB, 20_000 * MB);
         assert_eq!(
             candidate.map(|f| f.path.as_path()),
             Some(Path::new("/swapfile/9"))
         );
+    }
+
+    /// The sizes one laptop logged while it recreated a file every minute.
+    #[test]
+    fn headroom_file_outlives_a_ram_dip() {
+        let chunk = 512 * MB;
+        let (total, free) = (27_109 * MB, 3_641 * MB);
+        let size = headroom_file_size(headroom_floor(total, chunk), free, chunk);
+        let files = [
+            info(4_127 * MB, 600 * MB),
+            SwapFileInfo {
+                path: PathBuf::from("/swapfile/2"),
+                ..info(size, 0)
+            },
+        ];
+        let removable = |free: u64| {
+            swapfc()
+                .find_safe_removal_candidate(&files, total + size, free)
+                .map(|f| f.path.clone())
+        };
+        assert_eq!(removable(free + size), None);
+        // Twice 15% of the 27109 MB left without it is 8132 MB. At 8100 MB the
+        // smaller file could go, but then the largest would be the one kept.
+        assert_eq!(removable(8_100 * MB + size), None);
+        assert_eq!(
+            removable(8_200 * MB + size),
+            Some(PathBuf::from("/swapfile/2"))
+        );
+    }
+
+    #[test]
+    fn small_hosts_shed_the_headroom_file() {
+        // (swap left without the file, SwapFree needed there) in MB, with
+        // 512 MB chunks: 70% of the swap left, never under two chunks.
+        for (left, needed) in [(2303, 1612), (1463, 1024)] {
+            let size = 1090;
+            let survives = |free: u64| {
+                headroom_survives_removal(
+                    size * MB,
+                    (left + size) * MB,
+                    (free + size) * MB,
+                    512 * MB,
+                )
+            };
+            assert!(survives(needed + 1), "{left} MB left, {needed} MB free");
+            assert!(!survives(needed - 1), "{left} MB left, under {needed} MB");
+        }
+        // Two chunks is the least the trigger accepts, so even 1000 MB left
+        // entirely free would bring the file back.
+        assert!(!headroom_survives_removal(
+            512 * MB,
+            1512 * MB,
+            1512 * MB,
+            512 * MB
+        ));
     }
 
     #[test]
