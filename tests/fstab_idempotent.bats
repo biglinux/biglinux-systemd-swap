@@ -127,7 +127,13 @@ EOF
     kill -TERM -- "-$(cat "$PGID_FILE")"
     wait "$pid" || true
 
-    leftovers=$(find "$(dirname "$FSTAB")" -maxdepth 1 -name 'fstab.??????' | wc -l)
+    # setsid returns once the outer shell is gone, which can be before the
+    # subshell's trap has removed the tempfile.
+    for _ in $(seq 50); do
+        leftovers=$(find "$(dirname "$FSTAB")" -maxdepth 1 -name 'fstab.??????' | wc -l)
+        [ "$leftovers" -eq 0 ] && break
+        sleep 0.05
+    done
     [ "$leftovers" -eq 0 ]
     run grep -qF -- "$LINE" "$FSTAB"
     [ "$status" -ne 0 ]
