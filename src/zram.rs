@@ -1312,20 +1312,6 @@ impl ZramPool {
         // simply runs the way it always did.
         self.attach_backing_dev(&sysfs_path, new_id, disksize);
 
-        // Write entries out still compressed, so the read path does not have to
-        // decompress on the way back. Also init-time only, and absent before
-        // 7.1, so a failure here just costs CPU on writeback reads.
-        //
-        // It does not shrink the backing store: each written-back entry still
-        // reserves one 4 KiB block whatever its compressed size, so the disk
-        // spent per MB of RAM freed stays at roughly the compression ratio --
-        // measured 8.3 MB of disk for 2.8 MB of RAM. That ratio, not this
-        // setting, is why the store has to be sized generously.
-        let compressed_wb = format!("{}/compressed_writeback", sysfs_path);
-        if Path::new(&compressed_wb).exists() {
-            let _ = std::fs::write(&compressed_wb, "1");
-        }
-
         // Set disksize
         let disksize_path = format!("{}/disksize", sysfs_path);
         if let Err(e) = std::fs::write(&disksize_path, disksize.to_string()) {

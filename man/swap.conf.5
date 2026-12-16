@@ -107,7 +107,8 @@ the service unit's ReadWritePaths=.
 .IP zram_writeback_threshold=
 Only write back while the pool holds more than this percentage of
 .B zram_mem_limit
-(default 80). No store is created when
+(default 80). The pool gets that full only with data that barely compresses; at
+the usual 3\(en4x the pass does not run. No store is created when
 .B zram_writeback_path
 is on a rotational disk.
 .IP zram_writeback_idle=
