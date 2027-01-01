@@ -184,8 +184,10 @@ metadata chunk can be carved out. That check needs
 when it fails or cannot be read, only the free space above is checked.
 .SS MGLRU
 .IP mglru_min_ttl_ms=
-Pages younger than this many milliseconds are not reclaimed (default 1000;
-0 leaves the kernel setting alone). Needs a kernel with MGLRU.
+When memory runs short and even the oldest pages are younger than this many
+milliseconds, the kernel kills a program instead of thrashing, even with swap
+free (default 250; 0 leaves the kernel setting alone). A high value ends
+programs sooner. Needs a kernel with MGLRU.
 .SH AUTHOR
 Vilgot Fredenberg <vilgot@fredenberg.xyz>
 .SH "SEE ALSO"

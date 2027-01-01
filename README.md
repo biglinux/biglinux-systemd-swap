@@ -138,7 +138,7 @@ are recommendations for zram/zswap. Configure them via
 
 | Parameter | Value | Purpose |
 |-----------|-------|---------|
-| `min_ttl_ms` | 1000 | Pages younger than 1s are never reclaimed — protects working set from thrashing |
+| `min_ttl_ms` | 250 | When memory runs short and even the oldest pages are younger than 250 ms, the kernel kills a program instead of thrashing, even with swap free |
 
 ## Installation
 
@@ -223,7 +223,7 @@ only a top-level directory such as `/swapfile` gets its own subvolume.
 
 **Adjust anti-thrashing protection:**
 ```ini
-mglru_min_ttl_ms=3000      # Higher = more protection, less reclaim
+mglru_min_ttl_ms=1000      # Higher = less thrashing, but programs are killed sooner, even with swap free
 ```
 
 **Customize zram pool behavior:**
@@ -261,7 +261,7 @@ machine and external-process inventory.
 
 ```
 Memory pressure (free RAM < threshold)
-  → MGLRU protects working set (pages < 1s old)
+  → MGLRU evicts the oldest pages first
   → Kernel swaps cold anonymous pages:
       ├─ zram: compress with zstd level 3 → store in RAM
       │   ├─ Pool utilization > 85% → daemon adds zram device
