@@ -130,4 +130,7 @@ pub const SWAPFILE_BTRFS_MIN_UNALLOCATED: u64 = 1024 * 1024 * 1024;
 
 // ── MGLRU (Multi-Gen LRU) ──────────────────────────────────────────────────
 
-pub const MGLRU_MIN_TTL_MS: u32 = 1000;
+// When even the oldest pages are younger than this, the kernel calls the OOM
+// killer with swap still free, so a longer time lets a sudden allocation on a
+// small machine end a program.
+pub const MGLRU_MIN_TTL_MS: u32 = 250;
